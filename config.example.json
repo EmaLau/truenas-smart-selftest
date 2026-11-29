@@ -1,0 +1,8 @@
+{
+  "telegram_config": "/mnt/tank/apps/telegram.json",
+  "language": "en",
+  "hdd_priority": ["SERIAL-OF-A-DISK-TO-WATCH", "SERIAL-OF-THE-OLDEST-DISK"],
+  "rotation_weekdays": ["mon", "tue", "wed", "thu", "fri"],
+  "ssd_long_day": "after_hdds",
+  "summary_hour": 20
+}
