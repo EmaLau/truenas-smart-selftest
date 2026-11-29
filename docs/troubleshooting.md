@@ -6,7 +6,7 @@ Start with `sudo python3 smart_selftest.py status`: it shows what the script see
 
 The script takes the disks from `lsblk` and keeps those for which `smartctl -i` reports a serial number.
 
-- **Disks behind a USB enclosure or adapter.** Many USB bridges do not pass S.M.A.R.T. commands through. Try `sudo smartctl -i -d sat /dev/sdX`: if a device type makes it work, the bridge is fine but needs that option, which the script does not pass (it relies on `smartctl` guessing the type, as TrueNAS does). If no `-d` option works, the bridge cannot be used for self-tests: keep the disk out of the rotation, nothing else is needed.
+- **Disks behind a USB enclosure or adapter.** Many USB bridges do not pass S.M.A.R.T. commands through. Try `sudo smartctl -i -d sat /dev/sdX`: if a device type makes it work, the bridge is fine but needs that option: add it to `config.json` as `"device_types": {"SERIAL": "sat"}`, with the serial that `lsblk -d -o NAME,SERIAL` shows for that disk (often the bridge's, not the disk's) or the one `smartctl -i -d sat` shows. Other types worth a try: `usbjmicron`, `usbcypress`, `usbprolific`, `usbsunplus`. If no `-d` option works, the bridge cannot be used for self-tests: keep the disk out of the rotation, nothing else is needed.
 - **Disks behind a hardware RAID controller** (`megaraid`, `cciss`, …) are not supported: the disks are hidden behind the controller. An HBA in IT mode, as TrueNAS recommends, shows them as normal disks.
 - **Virtual disks** (a VM, zvols, `loop` and `sr` devices) have no S.M.A.R.T. data and are skipped on purpose.
 
@@ -19,6 +19,10 @@ The script takes the disks from `lsblk` and keeps those for which `smartctl -i` 
 - **The disk was replaced or reset** between the start and the check: the old pending test is dropped with this alert. Nothing to do.
 
 If a disk keeps doing it, test it with the tools of its manufacturer, or watch its other attributes in a tool like Scrutiny: the self-test cannot be relied on for that disk.
+
+## `install` reports another job
+
+`WARNING: job N ('…') also runs 'check'` means a cron job made by hand runs the same command as one of the jobs `install` created, so the command runs twice: delete it in System → Advanced Settings → Cron Jobs. A job that is already disabled never runs, so it gets only a `note:` line; delete it when you like.
 
 ## "Interrupted (host reset)" or "aborted" tests
 

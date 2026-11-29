@@ -97,6 +97,7 @@ To update: `git pull` in the same folder. `state.json` and `config.json` are not
 | `notify` | `{}` | More alert channels, next to Telegram: see below. |
 | `status_file` | none | Path of a JSON file that every `check` rewrites with the state of every disk, for dashboards and bots. Format: [docs/status.schema.json](docs/status.schema.json), example: [docs/status.example.json](docs/status.example.json). |
 | `schedule` | see below | Cron schedules used by `install`: `{"short": "0 2 * * 3", "daily": "0 9 * * *", "check": "30 2,21 * * *"}`. Give only the ones you want to change. |
+| `device_types` | `{}` | `smartctl -d` type for disks that `smartctl` cannot reach on its own, usually behind a USB bridge: `{"SERIAL": "sat"}`. The serial can be the one `lsblk -o NAME,SERIAL` shows (often the bridge's) or the one `smartctl` shows. See [troubleshooting](docs/troubleshooting.md). |
 | `smartctl` | `"/usr/sbin/smartctl"` | Path to `smartctl`. |
 
 The rotation has room for 4 HDDs per weekday in the shortest month: 20 with the default Monday–Friday. `list` warns if a month is too short for your disks, and `daily` sends an alert on the last rotation day if some HDDs got no long test.
