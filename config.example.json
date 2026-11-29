@@ -11,5 +11,7 @@
   "retry_interrupted": true,
   "notify": {
     "ntfy": {"url": "https://ntfy.sh/your-private-topic"}
-  }
+  },
+  "status_file": "/mnt/tank/apps/smart-status.json",
+  "schedule": {"short": "0 2 * * 3", "daily": "0 9 * * *", "check": "30 2,21 * * *"}
 }

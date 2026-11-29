@@ -1,0 +1,173 @@
+{
+ "schema_version": 1,
+ "tool": "truenas-smart-selftest",
+ "version": "1.2.0",
+ "generated": "2027-03-02T21:30:05",
+ "rotation": {
+  "weekdays": [
+   "mon",
+   "tue",
+   "wed",
+   "thu",
+   "fri"
+  ],
+  "days_this_month": 23,
+  "today": 2
+ },
+ "ok": false,
+ "disks": [
+  {
+   "dev": "sda",
+   "serial": "HDD0000001",
+   "kind": "hdd",
+   "model": "WD WD4001FYYG-01SL3",
+   "answered": true,
+   "health_ok": true,
+   "testing": true,
+   "temperature": 30,
+   "power_on_hours": 54616,
+   "last_short": {
+    "type": "Background short",
+    "result": "Completed",
+    "verdict": "ok",
+    "hours_ago": 107
+   },
+   "last_long": {
+    "type": "Background long",
+    "result": "Aborted (by user command)",
+    "verdict": "aborted",
+    "hours_ago": 1761
+   },
+   "last_good_long_hours_ago": null,
+   "next_long": "2027-04-01",
+   "counters": {
+    "grown_defects": 0,
+    "read_uncorrected": 0
+   },
+   "active_alerts": []
+  },
+  {
+   "dev": "sdb",
+   "serial": "HDD0000002",
+   "kind": "hdd",
+   "model": "WD WD4001FYYG-01SL3",
+   "answered": true,
+   "health_ok": true,
+   "testing": false,
+   "temperature": 31,
+   "power_on_hours": 33482,
+   "last_short": {
+    "type": "Background short",
+    "result": "Completed",
+    "verdict": "ok",
+    "hours_ago": 106
+   },
+   "last_long": {
+    "type": "Background long",
+    "result": "Completed",
+    "verdict": "ok",
+    "hours_ago": 452
+   },
+   "last_good_long_hours_ago": 452,
+   "next_long": "2027-03-02",
+   "counters": {
+    "grown_defects": 56,
+    "read_uncorrected": 39
+   },
+   "active_alerts": [
+    "threshold:grown_defects"
+   ]
+  },
+  {
+   "dev": "sdc",
+   "serial": "SSD0000001",
+   "kind": "ssd",
+   "model": "CT120BX500SSD1",
+   "answered": true,
+   "health_ok": true,
+   "testing": false,
+   "temperature": 30,
+   "power_on_hours": 12518,
+   "last_short": {
+    "type": "Short offline",
+    "result": "Completed without error",
+    "verdict": "ok",
+    "hours_ago": 105
+   },
+   "last_long": {
+    "type": "Extended offline",
+    "result": "Completed without error",
+    "verdict": "ok",
+    "hours_ago": 395
+   },
+   "last_good_long_hours_ago": 395,
+   "next_long": "2027-03-03",
+   "counters": {
+    "ata_5": 0,
+    "ata_197": 0,
+    "ata_198": 0
+   },
+   "active_alerts": []
+  },
+  {
+   "dev": "sdd",
+   "serial": "SSD0000002",
+   "kind": "ssd",
+   "model": "KingFast",
+   "answered": true,
+   "health_ok": true,
+   "testing": false,
+   "temperature": 42,
+   "power_on_hours": 10886,
+   "last_short": {
+    "type": "Short offline",
+    "result": "Interrupted (host reset)",
+    "verdict": "aborted",
+    "hours_ago": 105
+   },
+   "last_long": {
+    "type": "Extended offline",
+    "result": "Interrupted (host reset)",
+    "verdict": "aborted",
+    "hours_ago": 394
+   },
+   "last_good_long_hours_ago": 3106,
+   "next_long": "2027-03-03",
+   "counters": {
+    "ata_5": 0,
+    "ata_197": 0,
+    "ata_198": 0
+   },
+   "active_alerts": []
+  },
+  {
+   "dev": "nvme0n1",
+   "serial": "NVME000001",
+   "kind": "nvme",
+   "model": "CT500P3SSD8",
+   "answered": true,
+   "health_ok": true,
+   "testing": false,
+   "temperature": 31,
+   "power_on_hours": 10542,
+   "last_short": {
+    "type": "Short",
+    "result": "Completed without error",
+    "verdict": "ok",
+    "hours_ago": 102
+   },
+   "last_long": {
+    "type": "Extended",
+    "result": "Completed without error",
+    "verdict": "ok",
+    "hours_ago": 380
+   },
+   "last_good_long_hours_ago": 380,
+   "next_long": "2027-03-03",
+   "counters": {
+    "media_errors": 0
+   },
+   "active_alerts": []
+  }
+ ]
+}

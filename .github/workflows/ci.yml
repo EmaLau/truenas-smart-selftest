@@ -34,6 +34,11 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: pip install pytest==9.0.2
       - run: python -m pytest -v tests
+      - name: The status example is valid against the schema
+        if: matrix.python == '3.11'
+        run: |
+          python tests/make_status_example.py "$RUNNER_TEMP/status.json"
+          pipx run check-jsonschema==0.39.0 --schemafile docs/status.schema.json docs/status.example.json "$RUNNER_TEMP/status.json"
       - name: The script starts and validates the example configuration
         run: |
           python smart_selftest.py --version
