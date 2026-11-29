@@ -1,7 +1,7 @@
 {
  "schema_version": 1,
  "tool": "truenas-smart-selftest",
- "version": "1.2.0",
+ "version": "1.2.1",
  "generated": "2027-03-02T21:30:05",
  "rotation": {
   "weekdays": [

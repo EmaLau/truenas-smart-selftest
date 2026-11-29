@@ -28,8 +28,10 @@ def disk(dev, serial, kind="hdd"):
 def default_config():
     """Every test starts from the defaults, whatever config.json the developer has."""
     s.apply_config({})
+    s.DEV_TYPE.clear()
     yield
     s.apply_config({})
+    s.DEV_TYPE.clear()
 
 
 # --- rotation_index ---------------------------------------------------------
@@ -1197,3 +1199,87 @@ def test_install_warnings_and_missing_midclt(middleware, capsys, monkeypatch, tm
 def test_config_rejects_bad_values_1_2(cfg, key):
     with pytest.raises(SystemExit, match=f"config.json: {key}:"):
         s.apply_config(cfg)
+
+
+# --- 1.2.1 ---------------------------------------------------------------------------
+
+
+def test_install_only_notes_disabled_jobs_made_by_hand(middleware, capsys):
+    middleware.jobs = [
+        {
+            "id": 12,
+            "description": "SMART self-test: short",
+            "command": "/bin/python3 /mnt/Apps/x/smart_selftest.py short",
+            "enabled": False,
+        },
+        {
+            "id": 13,
+            "description": "SMART self-test: check",
+            "command": "/bin/python3 /mnt/Apps/x/smart_selftest.py check",
+            "enabled": True,
+        },
+    ]
+    s.cmd_install()
+    out = capsys.readouterr().out
+    assert "note: job 12 ('SMART self-test: short') also runs 'short' but is disabled" in out
+    assert "WARNING: job 12" not in out
+    assert "WARNING: job 13 ('SMART self-test: check') also runs 'check'" in out
+    assert {12, 13} <= {j["id"] for j in middleware.jobs}  # never touched
+
+
+class FakeSystem:
+    """lsblk and smartctl: a USB disk answers only with -d sat, and lsblk sees its bridge's serial."""
+
+    LSBLK = (
+        'NAME="sda" TYPE="disk" ROTA="1" SERIAL="WD-SAS0001"\n'
+        'NAME="sdb" TYPE="disk" ROTA="1" SERIAL="BRIDGE01"\n'
+        'NAME="sdc" TYPE="disk" ROTA="0" SERIAL=""\n'
+        'NAME="zd0" TYPE="disk" ROTA="0" SERIAL=""\n'
+        'NAME="sr0" TYPE="rom" ROTA="1" SERIAL=""\n'
+    )
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, args, **kw):
+        self.calls.append(args)
+        out = ""
+        if args[0] == "lsblk":
+            out = self.LSBLK
+        elif args[-1] == "/dev/sda":
+            out = json.dumps({"serial_number": "WD-SAS0001", "scsi_model_name": "SAS disk"})
+        elif args[-1] == "/dev/sdb" and "sat" in args:
+            out = json.dumps({"serial_number": "USB-DISK-01", "model_name": "USB disk"})
+        elif args[-1] == "/dev/sdc":
+            out = json.dumps({"serial_number": "SSD-USB-02", "model_name": "SSD"})
+        elif args[-1] == "/dev/zd0":
+            out = json.dumps({"serial_number": "ZVOL-0"})  # skipped by name, whatever smartctl says
+        return type("R", (), {"stdout": out, "returncode": 0})()
+
+
+def test_device_types_by_lsblk_or_smartctl_serial(monkeypatch):
+    system = FakeSystem()
+    monkeypatch.setattr(s.subprocess, "run", system)
+    assert [d["serial"] for d in s.discover()] == ["WD-SAS0001", "SSD-USB-02"]  # sdb needs -d sat
+    assert s.DEV_TYPE == {}
+    s.apply_config({"device_types": {"BRIDGE01": "sat", "SSD-USB-02": "usbjmicron"}})
+    disks = s.discover()
+    assert [(d["dev"], d["serial"], d["kind"]) for d in disks] == [
+        ("sda", "WD-SAS0001", "hdd"),
+        ("sdb", "USB-DISK-01", "hdd"),
+        ("sdc", "SSD-USB-02", "ssd"),
+    ]
+    assert s.DEV_TYPE == {"sdb": "sat", "sdc": "usbjmicron"}
+    assert s.smartctl_args("sdb", "-t", "long") == ["/usr/sbin/smartctl", "-t", "long", "-d", "sat", "/dev/sdb"]
+    assert s.smartctl_args("sda", "-j", "-a") == ["/usr/sbin/smartctl", "-j", "-a", "/dev/sda"]
+    system.calls.clear()
+    s.smart("sdc", "-a")
+    assert system.calls == [["/usr/sbin/smartctl", "-j", "-a", "-d", "usbjmicron", "/dev/sdc"]]
+    s.apply_config({})
+    assert len(s.discover()) == 2 and s.DEV_TYPE == {}  # nothing left from the previous run
+
+
+@pytest.mark.parametrize("value", [[], {"X": 1}, {"X": "sat -T permissive"}, {"X": ""}, {"X": "--all"}])
+def test_config_rejects_bad_device_types(value):
+    with pytest.raises(SystemExit, match="config.json: device_types:"):
+        s.apply_config({"device_types": value})

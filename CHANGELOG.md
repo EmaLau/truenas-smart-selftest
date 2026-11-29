@@ -2,6 +2,14 @@
 
 All notable changes to this project are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.2.1 — 2026-11-29
+
+No change is needed to an existing `config.json` or `state.json`.
+
+- **`device_types`**: a `smartctl -d` type for each disk that needs one, by serial number, for disks behind USB bridges that answer only with an explicit type (e.g. `{"SERIAL": "sat"}`). The serial can be the one `lsblk` shows, since some bridges hide the disk's own serial until they get the right type.
+- `install` no longer warns about disabled cron jobs made by hand for the same command: they never run, so it prints only a note.
+- 150 unit tests.
+
 ## 1.2.0 — 2026-11-29
 
 Installation and dashboards. No change is needed to an existing `config.json` or `state.json`.

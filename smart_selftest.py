@@ -42,7 +42,7 @@ import urllib.request
 from email.message import EmailMessage
 from pathlib import Path
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 BASE = Path(__file__).resolve().parent
 STATE = BASE / "state.json"
@@ -120,6 +120,7 @@ def apply_config(cfg):
     """Validate config.json and set the module settings. Exits with a message on bad values."""
     global TELEGRAM_CONFIG, SMARTCTL, HDD_PRIORITY, LANG, ROTATION_DAYS, SSD_LONG_DAY, SUMMARY_HOUR
     global MAX_DAYS_WITHOUT_LONG, THRESHOLDS, MAX_TEMPERATURE, RETRY_INTERRUPTED, NOTIFY, STATUS_FILE, SCHEDULE
+    global DEVICE_TYPES
 
     def bad(key, why):
         sys.exit(f"config.json: {key}: {why}")
@@ -181,6 +182,15 @@ def apply_config(cfg):
         e = NOTIFY["email"]
         if not e.get("host") or not e.get("from") or not isinstance(e.get("to"), list) or not e["to"]:
             bad("notify.email", "needs host, from and a list of to addresses")
+
+    # smartctl -d type for disks it cannot reach on its own (e.g. {"SERIAL": "sat"} behind a USB bridge),
+    # by serial number as lsblk or smartctl shows it.
+    DEVICE_TYPES = cfg.get("device_types", {})
+    if not isinstance(DEVICE_TYPES, dict):
+        bad("device_types", 'must be an object like {"SERIAL": "sat"}')
+    for k, v in DEVICE_TYPES.items():
+        if not isinstance(v, str) or not re.fullmatch(r"[a-z0-9][a-z0-9,+_-]*", v):
+            bad("device_types", f'{k}: must be a smartctl -d type like "sat" or "usbjmicron"')
 
     STATUS_FILE = Path(cfg["status_file"]) if cfg.get("status_file") else None
 
@@ -288,8 +298,16 @@ def notify(text):
 # --- disks and smartctl -----------------------------------------------------
 
 
+DEV_TYPE = {}  # dev -> smartctl -d type, filled by discover() from device_types
+
+
+def smartctl_args(dev, *args):
+    dtype = DEV_TYPE.get(dev)
+    return [SMARTCTL, *args, *(["-d", dtype] if dtype else []), f"/dev/{dev}"]
+
+
 def smart(dev, *args):
-    r = subprocess.run([SMARTCTL, "-j", *args, f"/dev/{dev}"], capture_output=True, text=True, check=False)
+    r = subprocess.run(smartctl_args(dev, "-j", *args), capture_output=True, text=True, check=False)
     try:
         return json.loads(r.stdout)
     except json.JSONDecodeError:
@@ -298,16 +316,25 @@ def smart(dev, *args):
 
 def discover():
     """Return [{dev, serial, kind, model}] with kind in hdd/ssd/nvme."""
-    out = subprocess.run(["lsblk", "-dn", "-o", "NAME,TYPE,ROTA"], capture_output=True, text=True, check=False).stdout
+    out = subprocess.run(
+        ["lsblk", "-dn", "-P", "-o", "NAME,TYPE,ROTA,SERIAL"], capture_output=True, text=True, check=False
+    ).stdout
     disks = []
+    DEV_TYPE.clear()
     for line in out.splitlines():
-        name, typ, rota = line.split()
+        f = dict(re.findall(r'(\w+)="([^"]*)"', line))
+        name, typ, rota = f.get("NAME", ""), f.get("TYPE", ""), f.get("ROTA", "")
         if typ != "disk" or name.startswith(("zd", "loop", "sr")):
             continue
+        # A USB bridge may hide the serial from smartctl until it gets the right -d type: try lsblk's first.
+        if f.get("SERIAL", "").strip() in DEVICE_TYPES:
+            DEV_TYPE[name] = DEVICE_TYPES[f["SERIAL"].strip()]
         info = smart(name, "-i")
         serial = info.get("serial_number")
         if not serial:
             continue
+        if name not in DEV_TYPE and serial in DEVICE_TYPES:
+            DEV_TYPE[name] = DEVICE_TYPES[serial]
         kind = "nvme" if name.startswith("nvme") else ("hdd" if rota == "1" else "ssd")
         model = info.get("model_name") or info.get("scsi_model_name") or ""
         disks.append({"dev": name, "serial": serial, "kind": kind, "model": model})
@@ -527,7 +554,7 @@ def start(disk, kind, state=None):
     if DRY:
         log(f"(dry) would start {kind} on {disk['dev']} {disk['serial']}")
         return True
-    r = subprocess.run([SMARTCTL, "-t", kind, f"/dev/{disk['dev']}"], capture_output=True, text=True, check=False)
+    r = subprocess.run(smartctl_args(disk["dev"], "-t", kind), capture_output=True, text=True, check=False)
     ok = r.returncode & 0b11 == 0  # bits 0-1: command line / device open errors
     log(
         f"{disk['dev']} {disk['serial']}: {kind} test {'started' if ok else 'FAILED to start'}"
@@ -892,6 +919,12 @@ def cmd_install(uninstall=False, enabled=True):
         for e in existing:
             command = e.get("command") or ""
             if e.get("description") != tag and "smart_selftest.py" in command and re.search(rf"\b{cmd}\b", command):
+                if e.get("enabled") is False:
+                    print(
+                        f"note: job {e['id']} ('{e.get('description')}') also runs '{cmd}' but is disabled, "
+                        "so it never runs: delete it when you like"
+                    )
+                    continue
                 print(
                     f"WARNING: job {e['id']} ('{e.get('description')}') also runs '{cmd}': remove it in "
                     "System → Advanced Settings → Cron Jobs, or the command runs twice"
