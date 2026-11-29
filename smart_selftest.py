@@ -15,7 +15,11 @@ this script is run by root cron jobs:
                                        defect counters, high temperature and disks
                                        without a recent long test; monthly summary
   list    -                            prints this month's rotation
-  status  -                            prints a table with every disk
+  status  -                            prints a table with every disk (--json: the
+                                       same data as JSON)
+  install -                            creates the three cron jobs through the TrueNAS
+                                       middleware (--disabled, --dry-run); uninstall
+                                       removes them
 
 Disks are discovered at every run and tracked by serial number, so a sdX rename
 or a replaced disk needs no change.  Suspend everything with a PAUSE file next to
@@ -28,6 +32,8 @@ Settings are read from config.json next to the script (see config.example.json).
 import calendar
 import datetime as dt
 import json
+import re
+import shutil
 import smtplib
 import subprocess
 import sys
@@ -36,7 +42,7 @@ import urllib.request
 from email.message import EmailMessage
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 BASE = Path(__file__).resolve().parent
 STATE = BASE / "state.json"
@@ -46,6 +52,13 @@ CONFIG = BASE / "config.json"
 
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 COUNTERS = ("grown_defects", "read_uncorrected", "ata_5", "ata_197", "ata_198", "media_errors")
+COMMANDS = ("short", "daily", "check")
+DEFAULT_SCHEDULE = {"short": "0 2 * * 3", "daily": "0 9 * * *", "check": "30 2,21 * * *"}
+JOB_PREFIX = "truenas-smart-selftest: "
+TESTED_VERSIONS = ("25.10",)  # TrueNAS versions this script has been run on (prefixes)
+VERSION_FILE = Path("/etc/version")
+# A test that smartctl started must show up in the self-test log within this time.
+MISSING_AFTER = {"short": dt.timedelta(hours=24), "long": dt.timedelta(hours=48)}
 
 MESSAGES = {
     "en": {
@@ -65,7 +78,12 @@ MESSAGES = {
         "no_long": "no long test",
         "ago": "{verdict}, {days} days ago",
         "today": "{verdict}, today",
+        "yesterday": "{verdict}, yesterday",
         "not_reached": "⚠️ SMART: {count} HDD(s) got no long test this month, the rotation has only {days} days: {disks}",
+        "missing": "❓ {label}: the {kind} test started on {date} never appeared in the self-test log",
+        "summary_counts": "Last long test: {ok} ok, {bad} aborted or failed, {none} none",
+        "summary_changes": "Counters changed this month:",
+        "summary_no_changes": "No defect counter changed this month.",
     },
     "it": {
         "start_failed": "⚠️ SMART: impossibile avviare il test {kind} su {label}",
@@ -84,7 +102,12 @@ MESSAGES = {
         "no_long": "nessun long",
         "ago": "{verdict}, {days} giorni fa",
         "today": "{verdict}, oggi",
+        "yesterday": "{verdict}, ieri",
         "not_reached": "⚠️ SMART: {count} HDD senza test lungo questo mese, la rotazione ha solo {days} giorni: {disks}",
+        "missing": "❓ {label}: il test {kind} avviato il {date} non è mai comparso nel registro dei test",
+        "summary_counts": "Ultimo long: {ok} ok, {bad} interrotti o falliti, {none} nessuno",
+        "summary_changes": "Contatori cambiati nel mese:",
+        "summary_no_changes": "Nessun contatore dei difetti è cambiato nel mese.",
     },
 }
 
@@ -96,7 +119,7 @@ def _is_int(v, low, high=None):
 def apply_config(cfg):
     """Validate config.json and set the module settings. Exits with a message on bad values."""
     global TELEGRAM_CONFIG, SMARTCTL, HDD_PRIORITY, LANG, ROTATION_DAYS, SSD_LONG_DAY, SUMMARY_HOUR
-    global MAX_DAYS_WITHOUT_LONG, THRESHOLDS, MAX_TEMPERATURE, RETRY_INTERRUPTED, NOTIFY
+    global MAX_DAYS_WITHOUT_LONG, THRESHOLDS, MAX_TEMPERATURE, RETRY_INTERRUPTED, NOTIFY, STATUS_FILE, SCHEDULE
 
     def bad(key, why):
         sys.exit(f"config.json: {key}: {why}")
@@ -159,6 +182,16 @@ def apply_config(cfg):
         if not e.get("host") or not e.get("from") or not isinstance(e.get("to"), list) or not e["to"]:
             bad("notify.email", "needs host, from and a list of to addresses")
 
+    STATUS_FILE = Path(cfg["status_file"]) if cfg.get("status_file") else None
+
+    sched = cfg.get("schedule", {})
+    if not isinstance(sched, dict) or any(k not in COMMANDS for k in sched):
+        bad("schedule", f"may contain only {', '.join(COMMANDS)}")
+    SCHEDULE = {**DEFAULT_SCHEDULE, **sched}
+    for k, v in SCHEDULE.items():
+        if not isinstance(v, str) or len(v.split()) != 5:
+            bad(f"schedule.{k}", f"must be a cron schedule with 5 fields, like {DEFAULT_SCHEDULE[k]!r}")
+
 
 def load_config():
     try:
@@ -171,6 +204,7 @@ def load_config():
 
 apply_config(load_config())
 DRY = "--dry-run" in sys.argv
+AS_JSON = "--json" in sys.argv
 
 
 def msg(key, **kw):
@@ -288,11 +322,15 @@ def load_state():
     return json.loads(STATE.read_text()) if STATE.exists() else {}
 
 
+def write_atomic(path, text):
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
 def save_state(state):
     if not DRY:
-        tmp = STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=1))
-        tmp.replace(STATE)
+        write_atomic(STATE, json.dumps(state, indent=1))
 
 
 def disk_state(state, serial):
@@ -450,7 +488,9 @@ def describe(j, kind):
         return msg("no_long") if kind == "long" else "-"
     if ago is None:
         return e["verdict"]
-    return msg("today", verdict=e["verdict"]) if ago < 24 else msg("ago", verdict=e["verdict"], days=ago // 24)
+    if ago < 48:
+        return msg("today" if ago < 24 else "yesterday", verdict=e["verdict"])
+    return msg("ago", verdict=e["verdict"], days=ago // 24)
 
 
 def counters(j):
@@ -477,9 +517,11 @@ def temperature(j):
 # --- commands ---------------------------------------------------------------
 
 
-def start(disk, kind):
-    """Start a test; True if it was started (or would be, in dry-run)."""
-    if in_progress(disk["dev"]):
+def start(disk, kind, state=None):
+    """Start a test; True if it was started (or would be, in dry-run).
+    With state, remember it, so that check can tell if it never reaches the self-test log."""
+    j = smart(disk["dev"], "-a")
+    if in_progress(disk["dev"], j):
         log(f"{disk['dev']} {disk['serial']}: test already running, {kind} skipped")
         return False
     if DRY:
@@ -493,12 +535,19 @@ def start(disk, kind):
     )
     if not ok:
         notify(msg("start_failed", kind=kind, label=label(disk)))
+    elif state is not None and power_on_hours(j) is not None:
+        pending = disk_state(state, disk["serial"]).setdefault("pending", [])
+        pending.append(
+            {"kind": kind, "started": dt.datetime.now().isoformat(timespec="seconds"), "hours": power_on_hours(j)}
+        )
     return ok
 
 
 def cmd_short(disks):
+    state = load_state()
     for d in disks:
-        start(d, "short")
+        start(d, "short", state)
+    save_state(state)
 
 
 def cmd_daily(disks, today):
@@ -507,15 +556,17 @@ def cmd_daily(disks, today):
         log("not a rotation day: nothing to do")
         return
     hdds = hdd_order(disks)
+    state = load_state()
     started = False
     if n <= len(hdds):
-        started = start(hdds[n - 1], "long") or started
+        started = start(hdds[n - 1], "long", state) or started
     if n == ssd_day(len(hdds)):
         for d in disks:
             if d["kind"] != "hdd":
-                started = start(d, "long") or started
+                started = start(d, "long", state) or started
     if n > len(hdds):
-        started = retry_interrupted(disks, today, skip_ssds=n == ssd_day(len(hdds))) or started
+        started = retry_interrupted(disks, today, state, skip_ssds=n == ssd_day(len(hdds))) or started
+    save_state(state)
     if not started:
         log(f"rotation day {n}: no long test scheduled")
     days = rotation_days_in_month(today)
@@ -524,9 +575,8 @@ def cmd_daily(disks, today):
         notify(msg("not_reached", count=len(missed), days=days, disks=", ".join(label(d) for d in missed)))
 
 
-def retry_interrupted(disks, today, skip_ssds=False):
+def retry_interrupted(disks, today, state, skip_ssds=False):
     """Restart long tests that check marked as interrupted this month: at most one HDD a day."""
-    state = load_state()
     month = f"{today:%Y-%m}"
     started = hdd_done = False
     for d in hdd_order(disks) + [d for d in disks if d["kind"] != "hdd"]:
@@ -534,12 +584,11 @@ def retry_interrupted(disks, today, skip_ssds=False):
         if s.get("retry") != month or (d["kind"] == "hdd" and hdd_done) or (d["kind"] != "hdd" and skip_ssds):
             continue
         log(f"{d['dev']} {d['serial']}: retrying the interrupted long test")
-        if start(d, "long"):
+        if start(d, "long", state):
             started = True
             hdd_done = hdd_done or d["kind"] == "hdd"
             s.pop("retry", None)
             s["retried"] = month
-    save_state(state)
     return started
 
 
@@ -553,19 +602,63 @@ def condition(s, key, active, alerts, text):
         flags.pop(key, None)
 
 
+def check_pending(d, j, s, now, alerts):
+    """Tests that smartctl started: drop those that reached the log, alert on those that never did."""
+    still = []
+    for p in s.get("pending", []):
+        now_hours = power_on_hours(j)
+        since = now_hours - p["hours"] if now_hours is not None else None
+        logged = since is not None and any(
+            e["kind"] == p["kind"] and (ago := hours_ago(j, e["hours"])) is not None and ago <= since
+            for e in entries(j)
+        )
+        if logged:
+            continue
+        started = dt.datetime.fromisoformat(p["started"])
+        if in_progress(d["dev"], j) or now - started <= MISSING_AFTER.get(p["kind"], MISSING_AFTER["long"]):
+            still.append(p)
+        else:
+            alerts.append(msg("missing", label=label(d), kind=p["kind"], date=f"{started:%Y-%m-%d %H:%M}"))
+    if still:
+        s["pending"] = still
+    else:
+        s.pop("pending", None)
+
+
+def summary_line(d, j, s):
+    parts = [f"{d['dev']} {d['kind']} {d['serial']}: {describe(j, 'long')}"]
+    if temperature(j) is not None:
+        parts.append(f"{temperature(j)}°C")
+    if power_on_hours(j) is not None:
+        parts.append(f"{power_on_hours(j)} h")
+    return " · ".join(parts)
+
+
+def month_changes(d, s):
+    base = s.get("month_start", {}).get("counters", {})
+    return [f"{label(d)}: {k} {base[k]} → {v}" for k, v in s["counters"].items() if k in base and v != base[k]]
+
+
 def cmd_check(disks, today, now=None):
     now = now or dt.datetime.now()
     state = load_state()
-    first_run = not state
     month = f"{today:%Y-%m}"
     alerts = []
     summary = []
+    changes = []
+    counts = {"ok": 0, "bad": 0, "none": 0}
+    records = []
+    new_disks = 0
     for d in disks:
         j = smart(d["dev"], "-a")
         if not j:
             alerts.append(msg("no_answer", label=label(d)))
+            records.append(disk_record(d, {}, disks, today, {}))
             continue
         s = disk_state(state, d["serial"])
+        # A disk seen for the first time only gets a baseline: its old log entries never alert.
+        first_run = not s["seen"] and not s["counters"]
+        new_disks += first_run
 
         healthy = j.get("smart_status", {}).get("passed", True)
         if not healthy and s.get("health_ok", True):
@@ -587,6 +680,10 @@ def cmd_check(disks, today, now=None):
             s["seen"].append(e["sig"])
         s["seen"] = s["seen"][-40:]
 
+        check_pending(d, j, s, now, alerts)
+
+        if s.get("month_start", {}).get("month") != month:
+            s["month_start"] = {"month": month, "counters": counters(j)}
         for k, v in counters(j).items():
             old = s["counters"].get(k)
             if old is not None and v > old:
@@ -608,7 +705,11 @@ def cmd_check(disks, today, now=None):
             text = msg("no_long_days", label=label(d), days=age // 24) if e else msg("no_long_never", label=label(d))
             condition(s, "no_long", late, alerts, text)
 
-        summary.append(f"{d['dev']} {d['kind']} {d['serial']}: {describe(j, 'long')}")
+        summary.append(summary_line(d, j, s))
+        changes += month_changes(d, s)
+        e, _ = last_test(j, "long")
+        counts["none" if e is None else "ok" if e["verdict"] == "ok" else "bad"] += 1
+        records.append(disk_record(d, j, disks, today, s))
 
     for a in alerts:
         log(f"ALERT {a}")
@@ -621,12 +722,16 @@ def cmd_check(disks, today, now=None):
         and now.hour >= SUMMARY_HOUR
         and state.get("_summary_sent") != month
     ):
-        notify(msg("summary_title", month=f"{today:%m/%Y}") + "\n" + "\n".join(summary))
+        report = [msg("summary_title", month=f"{today:%m/%Y}"), msg("summary_counts", **counts), *summary]
+        report += [msg("summary_changes"), *changes] if changes else [msg("summary_no_changes")]
+        notify("\n".join(report))
         state["_summary_sent"] = month
 
-    if first_run:
-        log(f"first run: baseline saved for {len(disks)} disks, no alerts for old entries")
+    if new_disks:
+        log(f"baseline saved for {new_disks} new disk(s), no alerts for their old log entries")
     save_state(state)
+    if STATUS_FILE and not DRY:
+        write_atomic(STATUS_FILE, json.dumps(status_document(records, today, now), indent=1, ensure_ascii=False) + "\n")
     if DRY:
         log("(dry) summary: " + "; ".join(summary))
 
@@ -645,7 +750,65 @@ def cmd_list(disks, today):
         print(f"WARNING: this month has only {days} rotation days, some disks get no long test")
 
 
+def test_record(j, kind):
+    e, ago = last_test(j, kind)
+    if e is None:
+        return None
+    return {"type": e["type"], "result": e["result"], "verdict": e["verdict"], "hours_ago": ago}
+
+
+def disk_record(d, j, disks, today, s):
+    """One disk in the JSON status (see docs/status.schema.json)."""
+    rec = {"dev": d["dev"], "serial": d["serial"], "kind": d["kind"], "model": d["model"], "answered": bool(j)}
+    if not j:
+        return rec
+    n = scheduled_long_day(d, disks)
+    nxt = next_rotation_date(today, n) if n else None
+    ok_long, ok_ago = last_test(j, "long", "ok")
+    rec.update(
+        {
+            "health_ok": j.get("smart_status", {}).get("passed", True),
+            "testing": in_progress(d["dev"], j),
+            "temperature": temperature(j),
+            "power_on_hours": power_on_hours(j),
+            "last_short": test_record(j, "short"),
+            "last_long": test_record(j, "long"),
+            "last_good_long_hours_ago": ok_ago if ok_long else None,
+            "next_long": nxt.isoformat() if nxt else None,
+            "counters": counters(j),
+            "active_alerts": sorted(k for k, v in s.get("alerted", {}).items() if v),
+        }
+    )
+    return rec
+
+
+def status_document(records, today, now):
+    return {
+        "schema_version": 1,
+        "tool": "truenas-smart-selftest",
+        "version": __version__,
+        "generated": now.isoformat(timespec="seconds"),
+        "rotation": {
+            "weekdays": [w for i, w in enumerate(WEEKDAYS) if i in ROTATION_DAYS],
+            "days_this_month": rotation_days_in_month(today),
+            "today": rotation_index(today),
+        },
+        "ok": all(r["answered"] and r["health_ok"] and not r["active_alerts"] for r in records),
+        "disks": records,
+    }
+
+
 def cmd_status(disks, today):
+    if AS_JSON:
+        state = load_state()
+        ordered = hdd_order(disks) + [d for d in disks if d["kind"] != "hdd"]
+        records = [disk_record(d, smart(d["dev"], "-a"), disks, today, state.get(d["serial"], {})) for d in ordered]
+        print(json.dumps(status_document(records, today, dt.datetime.now()), indent=1, ensure_ascii=False))
+        return
+    table_status(disks, today)
+
+
+def table_status(disks, today):
     """A table with every disk: health, last tests with their age, temperature, counters, next long test."""
     rows = [("DEV", "KIND", "SERIAL", "HEALTH", "TEMP", "LAST SHORT", "LAST LONG", "NEXT LONG", "COUNTERS")]
     for d in hdd_order(disks) + [d for d in disks if d["kind"] != "hdd"]:
@@ -678,13 +841,89 @@ def cmd_status(disks, today):
         print("  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip())
 
 
+def midclt(*args):
+    r = subprocess.run(["midclt", "call", *args], capture_output=True, text=True, check=True)
+    return json.loads(r.stdout) if r.stdout.strip() else None
+
+
+def _norm(field):
+    return str(int(field)) if field.isdigit() else field
+
+
+def cmd_install(uninstall=False, enabled=True):
+    """Create, update or remove the three cron jobs through the middleware, like System → Advanced does.
+    Jobs are recognised by their description, so running it again updates them instead of adding copies."""
+    if not shutil.which("midclt"):
+        sys.exit("install: midclt not found: run this on TrueNAS, as root")
+    version = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else ""
+    if version and not version.startswith(TESTED_VERSIONS):
+        print(f"WARNING: TrueNAS {version} has not been tested (tested: {', '.join(TESTED_VERSIONS)})")
+    if not str(BASE).startswith("/mnt/"):
+        print(
+            f"WARNING: {BASE} is not under /mnt: keep the script on a data pool, the boot pool is replaced on updates"
+        )
+    existing = midclt("cronjob.query") or []
+    changed = 0
+
+    def call(*args):
+        print(f"  midclt call {args[0]}" + (" ..." if len(args) > 1 else ""))
+        if not DRY:
+            midclt(*args)
+
+    for cmd in COMMANDS:
+        tag = JOB_PREFIX + cmd
+        found = [e for e in existing if e.get("description") == tag]
+        if uninstall:
+            for e in found:
+                print(f"remove job {e['id']} ({tag})")
+                call("cronjob.delete", str(e["id"]))
+                changed += 1
+            continue
+        minute, hour, dom, month, dow = SCHEDULE[cmd].split()
+        body = {
+            "description": tag,
+            "command": f"{sys.executable} {BASE / 'smart_selftest.py'} {cmd}",
+            "user": "root",
+            "enabled": enabled,
+            "stdout": True,  # hide normal output: it is in the log
+            "stderr": False,  # mail errors
+            "schedule": {"minute": minute, "hour": hour, "dom": dom, "month": month, "dow": dow},
+        }
+        for e in existing:
+            command = e.get("command") or ""
+            if e.get("description") != tag and "smart_selftest.py" in command and re.search(rf"\b{cmd}\b", command):
+                print(
+                    f"WARNING: job {e['id']} ('{e.get('description')}') also runs '{cmd}': remove it in "
+                    "System → Advanced Settings → Cron Jobs, or the command runs twice"
+                )
+        if found:
+            old = found[0]
+            same = all(old.get(k) == v for k, v in body.items() if k != "schedule") and all(
+                _norm(str(old.get("schedule", {}).get(k, ""))) == _norm(v) for k, v in body["schedule"].items()
+            )
+            if same:
+                print(f"ok     job {old['id']} ({tag})")
+                continue
+            print(f"update job {old['id']} ({tag}): {SCHEDULE[cmd]}  {body['command']}")
+            call("cronjob.update", str(old["id"]), json.dumps(body))
+        else:
+            print(f"create job ({tag}): {SCHEDULE[cmd]}  {body['command']}")
+            call("cronjob.create", json.dumps(body))
+        changed += 1
+    note = ", jobs created disabled" if changed and not (enabled or uninstall) else ""
+    print(("dry run: nothing changed" if DRY else f"{changed} change(s)") + note)
+
+
 def main():
     if "--version" in sys.argv:
         print(__version__)
         return
     cmd = next((a for a in sys.argv[1:] if not a.startswith("--")), "")
-    if cmd not in ("short", "daily", "check", "list", "status"):
+    if cmd not in ("short", "daily", "check", "list", "status", "install", "uninstall"):
         sys.exit(__doc__)
+    if cmd in ("install", "uninstall"):
+        cmd_install(uninstall=cmd == "uninstall", enabled="--disabled" not in sys.argv)
+        return
     if PAUSE.exists() and cmd not in ("list", "status"):
         log(f"{cmd}: PAUSE present, skipped")
         return

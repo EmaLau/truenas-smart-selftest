@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EmaLau/truenas-smart-selftest/blob/main/docs/status.schema.json",
+  "title": "truenas-smart-selftest status",
+  "description": "Written by `check` to `status_file`, and printed by `status --json`. Hours are power-on hours of the disk.",
+  "type": "object",
+  "required": ["schema_version", "tool", "version", "generated", "rotation", "ok", "disks"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "tool": {"const": "truenas-smart-selftest"},
+    "version": {"type": "string"},
+    "generated": {"type": "string", "description": "Local time of the check, ISO 8601."},
+    "rotation": {
+      "type": "object",
+      "required": ["weekdays", "days_this_month", "today"],
+      "additionalProperties": false,
+      "properties": {
+        "weekdays": {"type": "array", "items": {"enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]}},
+        "days_this_month": {"type": "integer", "minimum": 0},
+        "today": {"type": "integer", "minimum": 0, "description": "Rotation day number of today; 0 if today is not a rotation day."}
+      }
+    },
+    "ok": {"type": "boolean", "description": "Every disk answered, has a passing health status and no active alert."},
+    "disks": {"type": "array", "items": {"$ref": "#/$defs/disk"}}
+  },
+  "$defs": {
+    "test": {
+      "type": ["object", "null"],
+      "required": ["type", "result", "verdict", "hours_ago"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"type": "string", "description": "As smartctl names it, e.g. \"Extended offline\" or \"Background long\"."},
+        "result": {"type": "string"},
+        "verdict": {"enum": ["ok", "aborted", "failed", "unknown"]},
+        "hours_ago": {"type": ["integer", "null"], "minimum": 0}
+      }
+    },
+    "disk": {
+      "type": "object",
+      "required": ["dev", "serial", "kind", "model", "answered"],
+      "additionalProperties": false,
+      "properties": {
+        "dev": {"type": "string"},
+        "serial": {"type": "string"},
+        "kind": {"enum": ["hdd", "ssd", "nvme"]},
+        "model": {"type": "string"},
+        "answered": {"type": "boolean", "description": "false if smartctl gave no data: then only the fields above are present."},
+        "health_ok": {"type": "boolean"},
+        "testing": {"type": "boolean"},
+        "temperature": {"type": ["integer", "null"], "description": "°C"},
+        "power_on_hours": {"type": ["integer", "null"], "minimum": 0},
+        "last_short": {"$ref": "#/$defs/test"},
+        "last_long": {"$ref": "#/$defs/test"},
+        "last_good_long_hours_ago": {"type": ["integer", "null"], "minimum": 0},
+        "next_long": {"type": ["string", "null"], "format": "date"},
+        "counters": {
+          "type": "object",
+          "propertyNames": {"enum": ["grown_defects", "read_uncorrected", "ata_5", "ata_197", "ata_198", "media_errors"]},
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        },
+        "active_alerts": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^(no_long|temperature|threshold:[a-z0-9_]+)$"}
+        }
+      }
+    }
+  }
+}

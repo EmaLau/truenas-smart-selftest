@@ -192,7 +192,7 @@ def started(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(s, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(s, "HDD_PRIORITY", [])
-    monkeypatch.setattr(s, "start", lambda d, kind: calls.append((d["serial"], kind)) or True)
+    monkeypatch.setattr(s, "start", lambda d, kind, state=None: calls.append((d["serial"], kind)) or True)
     monkeypatch.setattr(s, "log", lambda msg: None)
     monkeypatch.setattr(s, "notify", lambda text: calls.append(("telegram", text)))
     return calls
@@ -515,6 +515,10 @@ def test_describe_today():
     j = load("scsi_hdd_ok")
     j["power_on_time"]["hours"] = 54509 + 23
     assert s.describe(j, "short") == "ok, today"
+    j["power_on_time"]["hours"] = 54509 + 47
+    assert s.describe(j, "short") == "ok, yesterday"
+    j["power_on_time"]["hours"] = 54509 + 48
+    assert s.describe(j, "short") == "ok, 2 days ago"
 
 
 def test_describe_without_any_long_test():
@@ -853,3 +857,343 @@ def test_status_table(monkeypatch, capsys):
     assert "23°C" in rows["sdc"] and "ok, 136 days ago" in rows["sdc"] and "2027-03-04" in rows["sdc"]
     assert "media_errors=0" in rows["nvme0"]
     assert "no answer" in rows["sdz"]
+
+
+# ===========================================================================
+# 1.2
+# ===========================================================================
+
+# --- tests that never reach the log ---------------------------------------------
+
+
+class FakeRun:
+    def __init__(self, returncode=0):
+        self.returncode = returncode
+        self.stdout = ""
+        self.calls = []
+
+    def __call__(self, args, **kw):
+        self.calls.append(args)
+        return self
+
+
+def test_start_remembers_the_test(monkeypatch):
+    monkeypatch.setattr(s, "DRY", False)
+    monkeypatch.setattr(s, "log", lambda text: None)
+    monkeypatch.setattr(s, "smart", lambda dev, *a: load("ata_ssd_ok"))
+    run = FakeRun()
+    monkeypatch.setattr(s.subprocess, "run", run)
+    state = {}
+    assert s.start(disk("sdc", "SSD0000001", "ssd"), "long", state) is True
+    assert run.calls == [["/usr/sbin/smartctl", "-t", "long", "/dev/sdc"]]
+    [p] = state["SSD0000001"]["pending"]
+    assert p["kind"] == "long" and p["hours"] == 12518 and p["started"]
+
+
+def test_start_remembers_nothing_on_failure_running_or_dry_run(monkeypatch):
+    monkeypatch.setattr(s, "log", lambda text: None)
+    monkeypatch.setattr(s, "notify", lambda text: None)
+    monkeypatch.setattr(s, "subprocess", type("P", (), {"run": FakeRun(returncode=2)}))
+    state = {}
+    monkeypatch.setattr(s, "smart", lambda dev, *a: load("ata_ssd_ok"))
+    monkeypatch.setattr(s, "DRY", False)
+    assert s.start(disk("sdc", "SSD0000001", "ssd"), "long", state) is False  # smartctl could not open the disk
+    monkeypatch.setattr(s, "smart", lambda dev, *a: load("ata_ssd_running"))
+    assert s.start(disk("sdc", "SSD0000001", "ssd"), "long", state) is False  # already testing
+    monkeypatch.setattr(s, "smart", lambda dev, *a: load("ata_ssd_ok"))
+    monkeypatch.setattr(s, "DRY", True)
+    assert s.start(disk("sdc", "SSD0000001", "ssd"), "long", state) is True
+    assert state == {}
+
+
+def with_pending(check, serial, kind, started, hours):
+    state = check.state
+    state[serial]["pending"] = [{"kind": kind, "started": started, "hours": hours}]
+    check.state_file.write_text(json.dumps(state))
+
+
+def run_at(check, when):
+    check.alerts.clear()
+    s.cmd_check(CHECK_DISKS, when.date(), now=when)
+    return check.alerts
+
+
+def test_missing_test_alerts_after_the_grace_time(check):
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_ok")}
+    check.run(CHECK_DISKS)
+    with_pending(check, "HDD0000001", "long", "2027-03-01T09:00:00", 54600)  # newest log entry: 54509
+    assert run_at(check, dt.datetime(2027, 3, 2, 2, 30)) == []
+    assert check.state["HDD0000001"]["pending"]
+    alerts = run_at(check, dt.datetime(2027, 3, 3, 21, 0))
+    assert alerts == [
+        "🧪 SMART tests:\n❓ sda (HDD0000001): the long test started on 2027-03-01 09:00 never appeared in the self-test log"
+    ]
+    assert "pending" not in check.state["HDD0000001"]
+    assert run_at(check, dt.datetime(2027, 3, 4, 21, 0)) == []
+
+
+def test_missing_test_found_in_the_log(check):
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_ok")}
+    check.run(CHECK_DISKS)
+    with_pending(check, "HDD0000001", "long", "2027-03-01T09:00:00", 54600)
+    check.outputs["sda"] = add_scsi_entry(load("scsi_hdd_ok"), "Background long", 0, "Completed", 54610)
+    assert run_at(check, dt.datetime(2027, 3, 5, 21, 0)) == []
+    assert "pending" not in check.state["HDD0000001"]
+
+
+def test_missing_test_logged_in_the_same_hour_it_started(check):
+    """A short test often ends within the power-on hour it started in."""
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_ok")}
+    check.run(CHECK_DISKS)
+    with_pending(check, "HDD0000001", "short", "2027-03-01T02:00:00", 54616)
+    check.outputs["sda"] = add_scsi_entry(load("scsi_hdd_ok"), "Background short", 0, "Completed", 54616)
+    assert run_at(check, dt.datetime(2027, 3, 3, 21, 0)) == []
+    assert "pending" not in check.state["HDD0000001"]
+
+
+def test_missing_test_still_running_is_kept(check):
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_ok")}
+    check.run(CHECK_DISKS)
+    with_pending(check, "HDD0000001", "short", "2027-03-01T09:00:00", 54616)
+    check.outputs["sda"] = load("scsi_hdd_running")
+    assert run_at(check, dt.datetime(2027, 3, 9, 21, 0)) == []
+    assert check.state["HDD0000001"]["pending"]
+
+
+def test_missing_test_on_ata_with_wrapped_hours(check):
+    """The ATA log keeps 16 bits: a test logged after the wrap still counts as found."""
+    j = load("ata_ssd_ok")
+    j["power_on_time"]["hours"] = 65536 + 10
+    table = j["ata_smart_self_test_log"]["standard"]["table"]
+    table.insert(0, dict(table[0], type={"value": 2, "string": "Extended offline"}, lifetime_hours=8))
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_ok")}
+    check.run(CHECK_DISKS)
+    with_pending(check, "SSD0000002", "long", "2027-03-01T09:00:00", 65536 + 5)
+    check.outputs["sdb"] = j
+    assert run_at(check, dt.datetime(2027, 3, 5, 21, 0)) == []
+    assert "pending" not in check.state["SSD0000002"]
+
+
+# --- baseline per disk -----------------------------------------------------------
+
+
+def test_a_disk_added_later_gets_its_own_baseline(check):
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_ok")}
+    check.run(CHECK_DISKS)
+    check.outputs["sdc"] = load("ata_ssd_interrupted")
+    assert check.run([*CHECK_DISKS, disk("sdc", "SSD0000009", "ssd")]) == []
+
+
+def test_short_before_the_first_check_does_not_hide_the_baseline(check):
+    """short and daily write state too: old log entries must still not alert on the first check."""
+    check.state_file.write_text(
+        json.dumps(
+            {"SSD0000002": {"seen": [], "counters": {}, "health_ok": True, "pending": []}},
+        )
+    )
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_interrupted")}
+    assert check.run(CHECK_DISKS) == []
+
+
+# --- monthly report ------------------------------------------------------------------
+
+
+def test_monthly_report(check):
+    check.outputs = {"sda": load("scsi_hdd_defects"), "sdb": load("ata_ssd_extended")}
+    s.cmd_check(CHECK_DISKS, dt.date(2027, 2, 26), now=dt.datetime(2027, 2, 26, 21, 0))
+    s.cmd_check(CHECK_DISKS, dt.date(2027, 3, 1), now=dt.datetime(2027, 3, 1, 2, 30))  # March baseline: 56
+    worse = load("scsi_hdd_defects")
+    worse["scsi_grown_defect_list"] = 58
+    check.outputs["sda"] = worse
+    check.alerts.clear()
+    s.cmd_check(CHECK_DISKS, dt.date(2027, 3, 2), now=dt.datetime(2027, 3, 2, 21, 0))
+    report = check.alerts[-1].splitlines()
+    assert report == [
+        "📋 SMART tests of 03/2027 completed:",
+        "Last long test: 2 ok, 0 aborted or failed, 0 none",
+        "sda hdd HDD0000001: ok, 18 days ago · 31°C · 33482 h",
+        "sdb ssd SSD0000002: ok, 136 days ago · 23°C · 15559 h",
+        "Counters changed this month:",
+        "sda (HDD0000001): grown_defects 56 → 58",
+    ]
+
+
+def test_monthly_report_without_changes_in_italian(check):
+    s.apply_config({"language": "it", "max_days_without_long": 0})
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_extended")}
+    s.cmd_check(CHECK_DISKS, dt.date(2027, 3, 2), now=dt.datetime(2027, 3, 2, 21, 0))
+    report = check.alerts[-1].splitlines()
+    assert report[1] == "Ultimo long: 1 ok, 1 interrotti o falliti, 0 nessuno"
+    assert report[-1] == "Nessun contatore dei difetti è cambiato nel mese."
+
+
+# --- JSON status ---------------------------------------------------------------------
+
+
+def test_check_writes_the_status_file(check, tmp_path):
+    out = tmp_path / "smart-status.json"
+    s.apply_config({"max_days_without_long": 0, "status_file": str(out), "thresholds": {"grown_defects": 50}})
+    check.outputs = {"sda": load("scsi_hdd_defects")}
+    s.cmd_check(CHECK_DISKS, dt.date(2027, 3, 2), now=dt.datetime(2027, 3, 2, 21, 30))
+    doc = json.loads(out.read_text())
+    assert doc["generated"] == "2027-03-02T21:30:00" and doc["ok"] is False
+    a, b = doc["disks"]
+    assert a["serial"] == "HDD0000001" and a["counters"]["grown_defects"] == 56
+    assert a["active_alerts"] == ["threshold:grown_defects"]
+    assert a["last_long"]["verdict"] == "ok" and a["last_good_long_hours_ago"] == a["last_long"]["hours_ago"]
+    assert a["next_long"] == "2027-04-01"
+    assert b == {"dev": "sdb", "serial": "SSD0000002", "kind": "ssd", "model": "", "answered": False}
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_check_dry_run_writes_no_status_file(check, tmp_path, monkeypatch):
+    out = tmp_path / "smart-status.json"
+    s.apply_config({"status_file": str(out)})
+    monkeypatch.setattr(s, "DRY", True)
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_ok")}
+    check.run(CHECK_DISKS)
+    assert not out.exists()
+
+
+def test_status_json(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(s, "AS_JSON", True)
+    monkeypatch.setattr(s, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(s, "smart", lambda dev, *a: load("nvme_ok"))
+    s.cmd_status([disk("nvme0n1", "NVME000001", "nvme")], dt.date(2027, 3, 2))
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["ok"] is True and doc["disks"][0]["last_short"]["verdict"] == "ok"
+
+
+def test_status_example_is_up_to_date():
+    import make_status_example
+
+    committed = json.loads((ROOT / "docs" / "status.example.json").read_text())
+    assert committed == json.loads(json.dumps(make_status_example.example(), ensure_ascii=False))
+
+
+# --- installer -----------------------------------------------------------------------
+
+
+class FakeMiddleware:
+    def __init__(self, jobs=()):
+        self.jobs = [dict(j) for j in jobs]
+        self.calls = []
+
+    def __call__(self, method, *args):
+        self.calls.append(method)
+        if method == "cronjob.query":
+            return copy.deepcopy(self.jobs)
+        if method == "cronjob.create":
+            job = json.loads(args[0])
+            job["id"] = 100 + len(self.jobs)
+            job["schedule"] = {
+                k: ("00" if v == "0" else v) for k, v in job["schedule"].items()
+            }  # as TrueNAS returns it
+            self.jobs.append(job)
+        elif method == "cronjob.update":
+            job = next(j for j in self.jobs if j["id"] == int(args[0]))
+            job.update(json.loads(args[1]))
+        elif method == "cronjob.delete":
+            self.jobs = [j for j in self.jobs if j["id"] != int(args[0])]
+        return None
+
+
+@pytest.fixture
+def middleware(monkeypatch, tmp_path):
+    mw = FakeMiddleware()
+    monkeypatch.setattr(s, "midclt", mw)
+    monkeypatch.setattr(s.shutil, "which", lambda name: "/usr/bin/midclt")
+    monkeypatch.setattr(s, "VERSION_FILE", tmp_path / "version")
+    (tmp_path / "version").write_text("25.10.1\n")
+    monkeypatch.setattr(s, "BASE", Path("/mnt/tank/apps/smart-selftest"))
+    monkeypatch.setattr(s, "DRY", False)
+    return mw
+
+
+def test_install_creates_three_jobs_then_reports_ok(middleware, capsys):
+    s.cmd_install()
+    jobs = {j["description"]: j for j in middleware.jobs}
+    assert set(jobs) == {
+        "truenas-smart-selftest: short",
+        "truenas-smart-selftest: daily",
+        "truenas-smart-selftest: check",
+    }
+    check_job = jobs["truenas-smart-selftest: check"]
+    assert check_job["command"] == f"{sys.executable} /mnt/tank/apps/smart-selftest/smart_selftest.py check"
+    assert check_job["user"] == "root" and check_job["enabled"] is True
+    assert check_job["schedule"] == {"minute": "30", "hour": "2,21", "dom": "*", "month": "*", "dow": "*"}
+    assert "3 change(s)" in capsys.readouterr().out
+    s.cmd_install()
+    out = capsys.readouterr().out
+    assert out.count("ok     job") == 3 and "0 change(s)" in out
+    assert "WARNING" not in out  # its own jobs are not "made by hand"
+    assert len(middleware.jobs) == 3
+
+
+def test_install_updates_a_changed_schedule(middleware, capsys):
+    s.cmd_install()
+    s.apply_config({"schedule": {"daily": "15 8 * * 1-5"}})
+    s.cmd_install()
+    out = capsys.readouterr().out
+    assert "update job" in out and "1 change(s)" in out
+    daily = next(j for j in middleware.jobs if j["description"].endswith("daily"))
+    assert daily["schedule"]["dow"] == "1-5" and len(middleware.jobs) == 3
+
+
+def test_install_warns_about_jobs_made_by_hand(middleware, capsys):
+    middleware.jobs = [
+        {
+            "id": 12,
+            "description": "SMART self-test: short",
+            "command": "/bin/python3 /mnt/Apps/x/smart_selftest.py short",
+        },
+        {"id": 7, "description": "other", "command": "/bin/bash /mnt/Apps/other.sh"},
+    ]
+    s.cmd_install()
+    out = capsys.readouterr().out
+    assert "WARNING: job 12 ('SMART self-test: short') also runs 'short'" in out
+    assert out.count("WARNING: job") == 1
+    assert any(j["id"] == 12 for j in middleware.jobs)  # never touched
+
+
+def test_install_dry_run_and_disabled(middleware, capsys, monkeypatch):
+    monkeypatch.setattr(s, "DRY", True)
+    s.cmd_install()
+    assert middleware.calls == ["cronjob.query"] and "dry run: nothing changed" in capsys.readouterr().out
+    monkeypatch.setattr(s, "DRY", False)
+    s.cmd_install(enabled=False)
+    assert all(j["enabled"] is False for j in middleware.jobs)
+    assert "jobs created disabled" in capsys.readouterr().out
+
+
+def test_uninstall_removes_only_its_jobs(middleware, capsys):
+    middleware.jobs = [{"id": 7, "description": "other", "command": "x"}]
+    s.cmd_install()
+    s.cmd_install(uninstall=True)
+    assert middleware.jobs == [{"id": 7, "description": "other", "command": "x"}]
+    assert "3 change(s)" in capsys.readouterr().out.splitlines()[-1]
+
+
+def test_install_warnings_and_missing_midclt(middleware, capsys, monkeypatch, tmp_path):
+    (tmp_path / "version").write_text("26.04.0\n")
+    monkeypatch.setattr(s, "BASE", Path("/root/smart-selftest"))
+    s.cmd_install()
+    out = capsys.readouterr().out
+    assert "WARNING: TrueNAS 26.04.0 has not been tested" in out
+    assert "is not under /mnt" in out
+    monkeypatch.setattr(s.shutil, "which", lambda name: None)
+    with pytest.raises(SystemExit, match="midclt not found"):
+        s.cmd_install()
+
+
+@pytest.mark.parametrize(
+    "cfg, key",
+    [
+        ({"schedule": {"weekly": "0 2 * * 3"}}, "schedule"),
+        ({"schedule": {"short": "0 2 * *"}}, "schedule.short"),
+        ({"schedule": []}, "schedule"),
+    ],
+)
+def test_config_rejects_bad_values_1_2(cfg, key):
+    with pytest.raises(SystemExit, match=f"config.json: {key}:"):
+        s.apply_config(cfg)

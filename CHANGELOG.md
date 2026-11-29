@@ -2,6 +2,19 @@
 
 All notable changes to this project are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.2.0 — 2026-11-29
+
+Installation and dashboards. No change is needed to an existing `config.json` or `state.json`.
+
+- **`install` command**: creates the three cron jobs through the TrueNAS middleware (`cronjob.create`), with `--dry-run` and `--disabled`; running it again updates its own jobs instead of adding copies, and jobs made by hand for the same command are reported, never touched. `uninstall` removes them. Schedules in the new `schedule` setting.
+- **Tests that never reach the log**: `short` and `daily` remember the tests they start, and `check` alerts when one has no entry in the self-test log after 24 hours (short) or 48 hours (long). Prompted by a real SSD whose long test was started but never appeared in its log.
+- **JSON status**: `status --json`, and `status_file` to have every `check` write it atomically, for dashboards and bots. Described by `docs/status.schema.json`, with an example in `docs/status.example.json`; both are checked in CI.
+- **Richer monthly report**: how many disks had their last long test ok, aborted or none; temperature and power-on hours for each disk; defect counters that changed during the month.
+- **Baseline per disk**: a disk seen for the first time never alerts about its old log entries, also when it is added later.
+- Ages of one day are shown as "yesterday".
+- README: "Why" section, examples of `config.json`, monthly report and `list`; new [troubleshooting](docs/troubleshooting.md) page.
+- 143 unit tests.
+
 ## 1.1.0 — 2026-11-29
 
 More useful alerts. No change is needed to an existing `config.json` or `state.json`.
