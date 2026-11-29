@@ -188,12 +188,13 @@ def test_in_progress_nvme_running():
 
 
 @pytest.fixture
-def started(monkeypatch):
+def started(monkeypatch, tmp_path):
     calls = []
+    monkeypatch.setattr(s, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(s, "HDD_PRIORITY", [])
-    monkeypatch.setattr(s, "start", lambda d, kind: calls.append((d["serial"], kind)))
+    monkeypatch.setattr(s, "start", lambda d, kind: calls.append((d["serial"], kind)) or True)
     monkeypatch.setattr(s, "log", lambda msg: None)
-    monkeypatch.setattr(s, "telegram", lambda text: calls.append(("telegram", text)))
+    monkeypatch.setattr(s, "notify", lambda text: calls.append(("telegram", text)))
     return calls
 
 
@@ -221,11 +222,13 @@ class Check:
     def __init__(self, monkeypatch, tmp_path):
         self.outputs = {}
         self.alerts = []
+        # the tests written for 1.0 do not expect the "no recent long test" alert
+        s.apply_config({"max_days_without_long": 0})
         monkeypatch.setattr(s, "STATE", tmp_path / "state.json")
         monkeypatch.setattr(s, "DRY", False)
         monkeypatch.setattr(s, "HDD_PRIORITY", [])
         monkeypatch.setattr(s, "log", lambda msg: None)
-        monkeypatch.setattr(s, "telegram", self.alerts.append)
+        monkeypatch.setattr(s, "notify", self.alerts.append)
         monkeypatch.setattr(s, "smart", lambda dev, *args: self.outputs.get(dev, {}))
         self.state_file = tmp_path / "state.json"
 
@@ -388,7 +391,7 @@ def test_config_example_is_valid():
 
 
 def test_italian_messages(check):
-    s.apply_config({"language": "it"})
+    s.apply_config({"language": "it", "max_days_without_long": 0})
     check.outputs = {"sda": load("scsi_hdd_defects"), "sdb": load("ata_ssd_ok")}
     check.run(CHECK_DISKS)
     worse = load("scsi_hdd_defects")
@@ -461,3 +464,392 @@ def test_list_output(monkeypatch, capsys):
     assert "SSD/NVMe long on rotation day 4: sdc, nvme0" in out
     assert "rotation days: mon, tue, wed, thu, fri; 23 this month; today 2027-03-03 is rotation day #3" in out
     assert "WARNING" not in out
+
+
+# ===========================================================================
+# 1.1
+# ===========================================================================
+
+
+def add_scsi_entry(j, code, value, result, hours):
+    """Put a new entry on top of a SCSI self-test log, as smartctl shows it."""
+    i = 0
+    while f"scsi_self_test_{i}" in j:
+        i += 1
+    for k in range(i, 0, -1):
+        j[f"scsi_self_test_{k}"] = j[f"scsi_self_test_{k - 1}"]
+    j["scsi_self_test_0"] = {
+        "code": {"value": 2, "string": code},
+        "result": {"value": value, "string": result},
+        "power_on_time": {"hours": hours},
+    }
+    return j
+
+
+# --- test age ----------------------------------------------------------------
+
+
+def test_entries_have_kind_and_hours():
+    rows = s.entries(load("ata_ssd_extended"))
+    assert rows[0]["kind"] == "short" and rows[0]["hours"] == 15157
+    assert ("long", "Extended offline", 12281) in [(e["kind"], e["type"], e["hours"]) for e in rows]
+
+
+@pytest.mark.parametrize(
+    "fixture, kind, expected",
+    [
+        ("scsi_hdd_ok", "short", "ok, 4 days ago"),  # 54616 - 54509 power-on hours
+        ("scsi_hdd_ok", "long", "aborted, 73 days ago"),
+        ("ata_ssd_extended", "long", "ok, 136 days ago"),
+        ("nvme_ok", "short", "ok, 4 days ago"),
+        ("scsi_hdd_running", "short", "ok, 4 days ago"),  # the running test is skipped
+        ("ata_ssd_ok", "long", "ok, 16 days ago"),
+        ("ata_ssd_interrupted", "short", "aborted, 4 days ago"),
+    ],
+)
+def test_describe(fixture, kind, expected):
+    assert s.describe(load(fixture), kind) == expected
+
+
+def test_describe_today():
+    j = load("scsi_hdd_ok")
+    j["power_on_time"]["hours"] = 54509 + 23
+    assert s.describe(j, "short") == "ok, today"
+
+
+def test_describe_without_any_long_test():
+    j = load("ata_ssd_ok")
+    table = j["ata_smart_self_test_log"]["standard"]["table"]
+    j["ata_smart_self_test_log"]["standard"]["table"] = [e for e in table if "Short" in e["type"]["string"]]
+    assert s.describe(j, "long") == "no long test"
+
+
+def test_hours_ago_ata_wraps_at_16_bits():
+    j = load("ata_ssd_ok")
+    j["power_on_time"]["hours"] = 65536 + 100
+    assert s.hours_ago(j, 65500) == 136  # logged before the wrap
+    assert s.hours_ago(j, 64) == 36  # logged after the wrap: the log keeps 65600 as 64
+
+
+def test_hours_ago_unknown():
+    j = load("scsi_hdd_ok")
+    assert s.hours_ago(j, None) is None
+    assert s.hours_ago(j, 99999) is None
+    del j["power_on_time"]
+    assert s.hours_ago(j, 1) is None
+
+
+def test_summary_shows_the_age(check):
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_extended")}
+    s.cmd_check(CHECK_DISKS, dt.date(2027, 3, 2), now=dt.datetime(2027, 3, 2, 21, 0))
+    assert "sda hdd HDD0000001: aborted, 73 days ago" in check.alerts[-1]
+    assert "sdb ssd SSD0000002: ok, 136 days ago" in check.alerts[-1]
+
+
+# --- no recent long test -------------------------------------------------------
+
+
+def test_no_long_alerts_once_and_again_after_a_good_test(check):
+    s.apply_config({"max_days_without_long": 45})
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_extended")}
+    alerts = check.run(CHECK_DISKS)
+    assert alerts == [
+        (
+            "🧪 SMART tests:\n"
+            "⏰ sda (HDD0000001): no completed long test in the self-test log\n"
+            "⏰ sdb (SSD0000002): no completed long test for 136 days"
+        )
+    ]
+    assert check.run(CHECK_DISKS) == []
+    # a long test completes on sda: the condition ends silently...
+    done = add_scsi_entry(load("scsi_hdd_ok"), "Background long", 0, "Completed", 54600)
+    check.outputs["sda"] = done
+    assert check.run(CHECK_DISKS) == []
+    assert "no_long" not in check.state["HDD0000001"]["alerted"]
+    # ...and 46 days later it starts again
+    later = copy.deepcopy(done)
+    later["power_on_time"]["hours"] = 54600 + 46 * 24
+    check.outputs["sda"] = later
+    assert check.run(CHECK_DISKS) == ["🧪 SMART tests:\n⏰ sda (HDD0000001): no completed long test for 46 days"]
+
+
+def test_no_long_ignores_young_disks_and_ssds_without_long_tests(check):
+    s.apply_config({"max_days_without_long": 45, "ssd_long_day": "never"})
+    young = load("scsi_hdd_ok")
+    young["power_on_time"]["hours"] = 30 * 24
+    for i in range(5):
+        young[f"scsi_self_test_{i}"]["power_on_time"]["hours"] = 1
+    check.outputs = {"sda": young, "sdb": load("ata_ssd_extended")}
+    assert check.run(CHECK_DISKS) == []
+
+
+def test_no_long_can_be_turned_off(check):
+    s.apply_config({"max_days_without_long": 0})
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_extended")}
+    assert check.run(CHECK_DISKS) == []
+
+
+# --- thresholds and temperature ---------------------------------------------------
+
+
+def test_threshold_alerts_once_while_above(check):
+    s.apply_config({"max_days_without_long": 0, "thresholds": {"grown_defects": 50, "read_uncorrected": 100}})
+    check.outputs = {"sda": load("scsi_hdd_defects"), "sdb": load("ata_ssd_ok")}
+    alerts = check.run(CHECK_DISKS)  # even on the first run: it is a condition, not an old log entry
+    assert alerts == ["🧪 SMART tests:\n🔴 sda (HDD0000001): grown_defects is 56, above the threshold of 50"]
+    assert check.run(CHECK_DISKS) == []
+    lower = load("scsi_hdd_defects")
+    lower["scsi_grown_defect_list"] = 50
+    check.outputs["sda"] = lower
+    assert check.run(CHECK_DISKS) == []
+    check.outputs["sda"] = load("scsi_hdd_defects")
+    alerts = check.run(CHECK_DISKS)
+    assert "grown_defects grew from 50 to 56" in alerts[0]
+    assert "grown_defects is 56, above the threshold of 50" in alerts[0]
+
+
+def test_temperature_alert(check):
+    s.apply_config({"max_days_without_long": 0, "max_temperature": 40})
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_interrupted")}  # 30 and 42 °C
+    assert check.run(CHECK_DISKS) == ["🧪 SMART tests:\n🌡️ sdb (SSD0000002): temperature 42°C, above 40°C"]
+    assert check.run(CHECK_DISKS) == []
+
+
+@pytest.mark.parametrize(
+    "cfg, key",
+    [
+        ({"max_days_without_long": -1}, "max_days_without_long"),
+        ({"thresholds": {"bad_sectors": 1}}, "thresholds"),
+        ({"thresholds": {"ata_5": "10"}}, "thresholds"),
+        ({"thresholds": [5]}, "thresholds"),
+        ({"max_temperature": 0}, "max_temperature"),
+        ({"retry_interrupted": "yes"}, "retry_interrupted"),
+        ({"notify": {"slack": {}}}, "notify"),
+        ({"notify": {"ntfy": {"url": "ntfy.sh/x"}}}, "notify.ntfy"),
+        ({"notify": {"email": {"host": "smtp.example.com", "from": "a@example.com"}}}, "notify.email"),
+    ],
+)
+def test_config_rejects_bad_values_1_1(cfg, key):
+    with pytest.raises(SystemExit, match=f"config.json: {key}:"):
+        s.apply_config(cfg)
+
+
+# --- interrupted long tests ------------------------------------------------------
+
+
+def test_check_schedules_a_retry_for_an_interrupted_long_test(check):
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_ok")}
+    check.run(CHECK_DISKS, today=dt.date(2027, 3, 2))
+    check.outputs["sda"] = add_scsi_entry(load("scsi_hdd_ok"), "Background long", 2, "Aborted (device reset ?)", 54610)
+    alerts = check.run(CHECK_DISKS, today=dt.date(2027, 3, 2))
+    assert alerts == [
+        (
+            "🧪 SMART tests:\n🟡 sda (HDD0000001): Background long test aborted (Aborted (device reset ?)): "
+            "it will be retried on the next free rotation day"
+        )
+    ]
+    assert check.state["HDD0000001"]["retry"] == "2027-03"
+
+
+def test_check_retries_only_once_a_month(check):
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_ok")}
+    check.run(CHECK_DISKS)
+    state = check.state
+    state["HDD0000001"]["retried"] = "2027-03"
+    check.state_file.write_text(json.dumps(state))
+    check.outputs["sda"] = add_scsi_entry(load("scsi_hdd_ok"), "Background long", 2, "Aborted (device reset ?)", 54610)
+    alerts = check.run(CHECK_DISKS, today=dt.date(2027, 3, 20))
+    assert "retried" not in alerts[0] and "retry" not in check.state["HDD0000001"]
+
+
+def test_check_no_retry_when_disabled(check):
+    s.apply_config({"max_days_without_long": 0, "retry_interrupted": False})
+    check.outputs = {"sda": load("scsi_hdd_ok"), "sdb": load("ata_ssd_ok")}
+    check.run(CHECK_DISKS)
+    check.outputs["sda"] = add_scsi_entry(load("scsi_hdd_ok"), "Background long", 2, "Aborted (device reset ?)", 54610)
+    check.run(CHECK_DISKS)
+    assert "retry" not in check.state["HDD0000001"]
+
+
+def write_retries(path, month, *serials):
+    path.write_text(json.dumps({x: {"seen": [], "counters": {}, "health_ok": True, "retry": month} for x in serials}))
+
+
+def test_daily_retries_on_free_days_one_hdd_at_a_time(started):
+    write_retries(s.STATE, "2027-03", "HDD0000003", "HDD0000002", "NVME000001")
+    s.cmd_daily(DISKS, dt.date(2027, 3, 2))  # rotation day 2: HDD0000002's own turn, no retries
+    assert started == [("HDD0000002", "long")]
+    started.clear()
+    s.cmd_daily(DISKS, dt.date(2027, 3, 3))  # day 3: the last HDD's turn, still no HDD retry beside it
+    assert started == [("HDD0000003", "long")]
+    started.clear()
+    s.cmd_daily(DISKS, dt.date(2027, 3, 4))  # day 4: the SSDs' turn; one HDD retry, the NVMe already runs
+    assert started == [("SSD0000001", "long"), ("NVME000001", "long"), ("HDD0000002", "long")]
+    started.clear()
+    s.cmd_daily(DISKS, dt.date(2027, 3, 5))  # day 5: the next HDD retry and the NVMe retry
+    assert started == [("HDD0000003", "long"), ("NVME000001", "long")]
+    started.clear()
+    s.cmd_daily(DISKS, dt.date(2027, 3, 8))
+    assert started == []
+    state = json.loads(s.STATE.read_text())
+    assert all(state[x].get("retried") == "2027-03" and "retry" not in state[x] for x in state)
+
+
+def test_daily_ignores_retries_of_past_months(started):
+    write_retries(s.STATE, "2027-02", "HDD0000003")
+    s.cmd_daily(DISKS, dt.date(2027, 3, 5))
+    assert started == []
+
+
+# --- notifications -------------------------------------------------------------
+
+
+@pytest.fixture
+def sent(monkeypatch, tmp_path):
+    out = []
+    monkeypatch.setattr(s, "DRY", False)
+    monkeypatch.setattr(s, "log", lambda text: out.append(("log", text)))
+    monkeypatch.setattr(s, "post", lambda url, data, headers: out.append(("post", url, data, headers)))
+    return out
+
+
+def test_notify_without_channels_only_logs(sent):
+    s.notify("hello")
+    assert sent == [("log", "ALERT (no notification channel configured): hello")]
+
+
+def test_notify_telegram_ntfy_and_webhook(sent, tmp_path):
+    tg = tmp_path / "telegram.json"
+    tg.write_text(json.dumps({"bot_token": "123:abc", "allowed_chat_ids": [1, 2]}))
+    s.apply_config(
+        {
+            "telegram_config": str(tg),
+            "notify": {
+                "ntfy": {"url": "https://ntfy.example.com/disks", "token": "tk"},
+                "webhook": {"url": "https://hooks.example.com/x", "field": "content"},
+            },
+        }
+    )
+    s.notify("🧪 SMART tests:\nline")
+    posts = [p for p in sent if p[0] == "post"]
+    assert [p[1] for p in posts] == [
+        "https://api.telegram.org/bot123:abc/sendMessage",
+        "https://api.telegram.org/bot123:abc/sendMessage",
+        "https://ntfy.example.com/disks",
+        "https://hooks.example.com/x",
+    ]
+    assert b"chat_id=2" in posts[1][2]
+    assert posts[2][2] == "🧪 SMART tests:\nline".encode() and posts[2][3]["Authorization"] == "Bearer tk"
+    assert json.loads(posts[3][2]) == {"content": "🧪 SMART tests:\nline"}
+
+
+def test_notify_a_failing_channel_does_not_stop_the_others(sent, monkeypatch):
+    s.apply_config(
+        {"notify": {"ntfy": {"url": "https://ntfy.example.com/a"}, "webhook": {"url": "https://h.example.com"}}}
+    )
+
+    def post(url, data, headers):
+        if "ntfy" in url:
+            raise OSError("connection refused")
+        sent.append(("post", url))
+
+    monkeypatch.setattr(s, "post", post)
+    s.notify("x")
+    assert ("post", "https://h.example.com") in sent
+    assert any(p[0] == "log" and p[1].startswith("NTFY FAILED") for p in sent)
+
+
+def test_notify_email(sent, monkeypatch, tmp_path):
+    pw = tmp_path / "pw"
+    pw.write_text("secret\n")
+    smtp = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout):
+            smtp.append(("connect", host, port))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def starttls(self):
+            smtp.append(("starttls",))
+
+        def login(self, user, password):
+            smtp.append(("login", user, password))
+
+        def send_message(self, m):
+            smtp.append(("send", m["Subject"], m["To"], m.get_content().strip()))
+
+    monkeypatch.setattr(s.smtplib, "SMTP", FakeSMTP)
+    s.apply_config(
+        {
+            "notify": {
+                "email": {
+                    "host": "smtp.example.com",
+                    "username": "nas",
+                    "password_file": str(pw),
+                    "from": "nas@example.com",
+                    "to": ["me@example.com", "you@example.com"],
+                }
+            }
+        }
+    )
+    s.notify("🧪 SMART tests:\nsda failed")
+    assert smtp == [
+        ("connect", "smtp.example.com", 587),
+        ("starttls",),
+        ("login", "nas", "secret"),
+        ("send", "🧪 SMART tests:", "me@example.com, you@example.com", "🧪 SMART tests:\nsda failed"),
+    ]
+
+
+def test_notify_dry_run_sends_nothing(sent, monkeypatch):
+    monkeypatch.setattr(s, "DRY", True)
+    s.apply_config({"notify": {"ntfy": {"url": "https://ntfy.example.com/a"}}})
+    s.notify("x")
+    assert sent == [("log", "NOTIFY (dry): x")]
+
+
+# --- status --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "today, n, expected",
+    [
+        (dt.date(2027, 3, 3), 3, dt.date(2027, 3, 3)),
+        (dt.date(2027, 3, 3), 1, dt.date(2027, 4, 1)),
+        (dt.date(2027, 12, 20), 2, dt.date(2028, 1, 4)),
+        (dt.date(2027, 3, 3), 25, None),  # no month has 25 weekdays
+    ],
+)
+def test_next_rotation_date(today, n, expected):
+    assert s.next_rotation_date(today, n) == expected
+
+
+def test_status_table(monkeypatch, capsys):
+    outputs = {
+        "sda": load("scsi_hdd_running"),
+        "sdb": load("scsi_hdd_defects"),
+        "sdc": load("ata_ssd_extended"),
+        "nvme0": load("nvme_ok"),
+    }
+    monkeypatch.setattr(s, "smart", lambda dev, *args: outputs.get(dev, {}))
+    disks = [
+        disk("sda", "HDD0000001"),
+        disk("sdb", "HDD0000002"),
+        disk("sdc", "SSD0000003", "ssd"),
+        disk("nvme0", "NVME000001", "nvme"),
+        disk("sdz", "HDD0000009"),
+    ]
+    s.cmd_status(disks, dt.date(2027, 3, 2))
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("DEV") and "LAST SHORT" in lines[0] and "NEXT LONG" in lines[0]
+    rows = {line.split()[0]: line for line in lines[1:]}
+    assert "ok, testing" in rows["sda"] and "aborted, 73 days ago" in rows["sda"] and "2027-04-01" in rows["sda"]
+    assert "grown_defects=56 read_uncorrected=39" in rows["sdb"] and "2027-03-02" in rows["sdb"]
+    assert "23°C" in rows["sdc"] and "ok, 136 days ago" in rows["sdc"] and "2027-03-04" in rows["sdc"]
+    assert "media_errors=0" in rows["nvme0"]
+    assert "no answer" in rows["sdz"]

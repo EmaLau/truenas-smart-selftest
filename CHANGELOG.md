@@ -2,6 +2,19 @@
 
 All notable changes to this project are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.1.0 — 2026-11-29
+
+More useful alerts. No change is needed to an existing `config.json` or `state.json`.
+
+- **Age of the last test**: the monthly summary shows how long ago each disk's last long test ran (e.g. "ok, 12 days ago"), counted in power-on hours; ATA logs that keep only 16 bits of the hours are handled.
+- **No recent long test**: new alert when a disk has no completed long test for `max_days_without_long` days (default 45, `0` to turn off), or none at all in its log.
+- **Thresholds and temperature**: `thresholds` alerts when a defect counter goes above a value, `max_temperature` when a disk is too hot. Like the new alert above, they are sent once when the condition starts.
+- **Interrupted long tests are retried** once a month, on the next rotation day without an HDD long test, one HDD at a time (`retry_interrupted`, on by default).
+- **More notification channels**: ntfy, e-mail (SMTP with STARTTLS, password in a separate file) and a generic JSON webhook, next to Telegram. A failing channel does not stop the others.
+- **`status` command**: a table with every disk's health, temperature, last short and long test with their age, next scheduled long test and defect counters.
+- `state.json` is written atomically.
+- 119 unit tests, all built on the real `smartctl -j` outputs.
+
 ## 1.0.0 — 2026-11-29
 
 First public release.

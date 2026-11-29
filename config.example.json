@@ -4,5 +4,12 @@
   "hdd_priority": ["SERIAL-OF-A-DISK-TO-WATCH", "SERIAL-OF-THE-OLDEST-DISK"],
   "rotation_weekdays": ["mon", "tue", "wed", "thu", "fri"],
   "ssd_long_day": "after_hdds",
-  "summary_hour": 20
+  "summary_hour": 20,
+  "max_days_without_long": 45,
+  "thresholds": {"grown_defects": 100, "ata_5": 50},
+  "max_temperature": 55,
+  "retry_interrupted": true,
+  "notify": {
+    "ntfy": {"url": "https://ntfy.sh/your-private-topic"}
+  }
 }

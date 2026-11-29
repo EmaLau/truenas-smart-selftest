@@ -8,11 +8,14 @@ this script is run by root cron jobs:
   daily   e.g. every day 09:00         on the Nth rotation day of the month (Mon-Fri
                                        by default), a long test on the Nth HDD; on
                                        the day after the last HDD, long tests on all
-                                       SSDs and NVMe drives
+                                       SSDs and NVMe drives; interrupted long tests
+                                       are retried on a free rotation day
   check   e.g. 02:30 and 21:00         reads the results; alerts on failed or aborted
-                                       tests, failing health or growing defect
-                                       counters; monthly summary after the last long test
+                                       tests, failing health, growing or too high
+                                       defect counters, high temperature and disks
+                                       without a recent long test; monthly summary
   list    -                            prints this month's rotation
+  status  -                            prints a table with every disk
 
 Disks are discovered at every run and tracked by serial number, so a sdX rename
 or a replaced disk needs no change.  Suspend everything with a PAUSE file next to
@@ -25,13 +28,15 @@ Settings are read from config.json next to the script (see config.example.json).
 import calendar
 import datetime as dt
 import json
+import smtplib
 import subprocess
 import sys
 import urllib.parse
 import urllib.request
+from email.message import EmailMessage
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 BASE = Path(__file__).resolve().parent
 STATE = BASE / "state.json"
@@ -40,6 +45,7 @@ PAUSE = BASE / "PAUSE"
 CONFIG = BASE / "config.json"
 
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+COUNTERS = ("grown_defects", "read_uncorrected", "ata_5", "ata_197", "ata_198", "media_errors")
 
 MESSAGES = {
     "en": {
@@ -48,10 +54,17 @@ MESSAGES = {
         "health_failed": "🔴 {label}: SMART health status FAILED",
         "test_failed": "🔴 {label}: {type} test FAILED ({result})",
         "test_aborted": "🟡 {label}: {type} test aborted ({result})",
+        "retry_note": "it will be retried on the next free rotation day",
         "counter_grew": "🟠 {label}: {counter} grew from {old} to {new}",
+        "over_threshold": "🔴 {label}: {counter} is {value}, above the threshold of {limit}",
+        "too_hot": "🌡️ {label}: temperature {value}°C, above {limit}°C",
+        "no_long_days": "⏰ {label}: no completed long test for {days} days",
+        "no_long_never": "⏰ {label}: no completed long test in the self-test log",
         "alerts_title": "🧪 SMART tests:",
         "summary_title": "📋 SMART tests of {month} completed:",
         "no_long": "no long test",
+        "ago": "{verdict}, {days} days ago",
+        "today": "{verdict}, today",
         "not_reached": "⚠️ SMART: {count} HDD(s) got no long test this month, the rotation has only {days} days: {disks}",
     },
     "it": {
@@ -60,18 +73,30 @@ MESSAGES = {
         "health_failed": "🔴 {label}: stato SMART FAILED",
         "test_failed": "🔴 {label}: test {type} FALLITO ({result})",
         "test_aborted": "🟡 {label}: test {type} interrotto ({result})",
+        "retry_note": "verrà ripetuto nel prossimo giorno libero della rotazione",
         "counter_grew": "🟠 {label}: {counter} salito da {old} a {new}",
+        "over_threshold": "🔴 {label}: {counter} vale {value}, sopra la soglia di {limit}",
+        "too_hot": "🌡️ {label}: temperatura {value}°C, sopra {limit}°C",
+        "no_long_days": "⏰ {label}: nessun long completato da {days} giorni",
+        "no_long_never": "⏰ {label}: nessun long completato nel registro dei test",
         "alerts_title": "🧪 Test SMART:",
         "summary_title": "📋 Test SMART di {month} completati:",
         "no_long": "nessun long",
+        "ago": "{verdict}, {days} giorni fa",
+        "today": "{verdict}, oggi",
         "not_reached": "⚠️ SMART: {count} HDD senza test lungo questo mese, la rotazione ha solo {days} giorni: {disks}",
     },
 }
 
 
+def _is_int(v, low, high=None):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= low and (high is None or v <= high)
+
+
 def apply_config(cfg):
     """Validate config.json and set the module settings. Exits with a message on bad values."""
     global TELEGRAM_CONFIG, SMARTCTL, HDD_PRIORITY, LANG, ROTATION_DAYS, SSD_LONG_DAY, SUMMARY_HOUR
+    global MAX_DAYS_WITHOUT_LONG, THRESHOLDS, MAX_TEMPERATURE, RETRY_INTERRUPTED, NOTIFY
 
     def bad(key, why):
         sys.exit(f"config.json: {key}: {why}")
@@ -95,13 +120,44 @@ def apply_config(cfg):
     ROTATION_DAYS = {WEEKDAYS.index(d) for d in days}
 
     SSD_LONG_DAY = cfg.get("ssd_long_day", "after_hdds")
-    is_day = isinstance(SSD_LONG_DAY, int) and not isinstance(SSD_LONG_DAY, bool) and 1 <= SSD_LONG_DAY <= 31
-    if SSD_LONG_DAY not in ("after_hdds", "never") and not is_day:
+    if SSD_LONG_DAY not in ("after_hdds", "never") and not _is_int(SSD_LONG_DAY, 1, 31):
         bad("ssd_long_day", '"after_hdds", "never" or a rotation day number (1 = first)')
 
     SUMMARY_HOUR = cfg.get("summary_hour", 20)
-    if not (isinstance(SUMMARY_HOUR, int) and not isinstance(SUMMARY_HOUR, bool) and 0 <= SUMMARY_HOUR <= 23):
+    if not _is_int(SUMMARY_HOUR, 0, 23):
         bad("summary_hour", "must be an hour from 0 to 23")
+
+    MAX_DAYS_WITHOUT_LONG = cfg.get("max_days_without_long", 45)
+    if not _is_int(MAX_DAYS_WITHOUT_LONG, 0):
+        bad("max_days_without_long", "must be a number of days (0 = never alert)")
+
+    THRESHOLDS = cfg.get("thresholds", {})
+    if not isinstance(THRESHOLDS, dict):
+        bad("thresholds", 'must be an object like {"grown_defects": 100}')
+    for k, v in THRESHOLDS.items():
+        if k not in COUNTERS:
+            bad("thresholds", f"{k!r} is not one of {', '.join(COUNTERS)}")
+        if not _is_int(v, 0):
+            bad("thresholds", f"{k}: must be a number from 0 up")
+
+    MAX_TEMPERATURE = cfg.get("max_temperature")
+    if MAX_TEMPERATURE is not None and not _is_int(MAX_TEMPERATURE, 1, 150):
+        bad("max_temperature", "must be degrees Celsius, or null")
+
+    RETRY_INTERRUPTED = cfg.get("retry_interrupted", True)
+    if not isinstance(RETRY_INTERRUPTED, bool):
+        bad("retry_interrupted", "must be true or false")
+
+    NOTIFY = cfg.get("notify", {})
+    if not isinstance(NOTIFY, dict) or any(k not in ("ntfy", "webhook", "email") for k in NOTIFY):
+        bad("notify", "may contain only ntfy, webhook and email")
+    for k in ("ntfy", "webhook"):
+        if k in NOTIFY and not str(NOTIFY[k].get("url", "")).startswith(("http://", "https://")):
+            bad(f"notify.{k}", "needs an http(s) url")
+    if "email" in NOTIFY:
+        e = NOTIFY["email"]
+        if not e.get("host") or not e.get("from") or not isinstance(e.get("to"), list) or not e["to"]:
+            bad("notify.email", "needs host, from and a list of to addresses")
 
 
 def load_config():
@@ -130,22 +186,72 @@ def log(text):
             f.write(line + "\n")
 
 
-def telegram(text):
+# --- notifications ----------------------------------------------------------
+
+
+def post(url, data, headers):
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    urllib.request.urlopen(req, timeout=20).read()
+
+
+def send_telegram(text):
+    d = json.loads(TELEGRAM_CONFIG.read_text())
+    token = d["bot_token"].strip()
+    for chat in d["allowed_chat_ids"]:
+        data = urllib.parse.urlencode({"chat_id": str(chat), "text": text[:4000]}).encode()
+        post(f"https://api.telegram.org/bot{token}/sendMessage", data, {})
+
+
+def send_ntfy(text):
+    c = NOTIFY["ntfy"]
+    headers = {"Title": "SMART", "Tags": "floppy_disk"}
+    if c.get("token"):
+        headers["Authorization"] = f"Bearer {c['token']}"
+    post(c["url"], text.encode(), headers)
+
+
+def send_webhook(text):
+    c = NOTIFY["webhook"]
+    post(c["url"], json.dumps({c.get("field", "text"): text}).encode(), {"Content-Type": "application/json"})
+
+
+def send_email(text):
+    c = NOTIFY["email"]
+    m = EmailMessage()
+    m["Subject"] = text.splitlines()[0]
+    m["From"] = c["from"]
+    m["To"] = ", ".join(c["to"])
+    m.set_content(text)
+    with smtplib.SMTP(c["host"], c.get("port", 587), timeout=20) as s:
+        if c.get("starttls", True):
+            s.starttls()
+        if c.get("username"):
+            s.login(c["username"], Path(c["password_file"]).read_text().strip())
+        s.send_message(m)
+
+
+def notify(text):
+    """Send text to every configured channel. A failing channel never stops the run."""
     if DRY:
-        log(f"TELEGRAM (dry): {text}")
+        log(f"NOTIFY (dry): {text}")
         return
-    if TELEGRAM_CONFIG is None:
-        log(f"ALERT (no Telegram configured): {text}")
+    channels = [
+        (n, f) for n, f in (("ntfy", send_ntfy), ("webhook", send_webhook), ("email", send_email)) if n in NOTIFY
+    ]
+    if TELEGRAM_CONFIG is not None:
+        channels.insert(0, ("telegram", send_telegram))
+    if not channels:
+        log(f"ALERT (no notification channel configured): {text}")
         return
-    try:
-        d = json.loads(TELEGRAM_CONFIG.read_text())
-        token = d["bot_token"].strip()
-        for chat in d["allowed_chat_ids"]:
-            data = urllib.parse.urlencode({"chat_id": str(chat), "text": text[:4000]}).encode()
-            urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=20).read()
-        log(f"TELEGRAM: {text.splitlines()[0]}")
-    except (OSError, ValueError, KeyError, TypeError) as e:  # an alert failure must not stop the run
-        log(f"TELEGRAM FAILED: {e!r}")
+    for name, send in channels:
+        try:
+            send(text)
+            log(f"{name.upper()}: {text.splitlines()[0]}")
+        except (OSError, ValueError, KeyError, TypeError, smtplib.SMTPException) as e:
+            log(f"{name.upper()} FAILED: {e!r}")
+
+
+# --- disks and smartctl -----------------------------------------------------
 
 
 def smart(dev, *args):
@@ -178,6 +284,24 @@ def label(disk):
     return f"{disk['dev']} ({disk['serial']})"
 
 
+def load_state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {}
+
+
+def save_state(state):
+    if not DRY:
+        tmp = STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=1))
+        tmp.replace(STATE)
+
+
+def disk_state(state, serial):
+    return state.setdefault(serial, {"seen": [], "counters": {}, "health_ok": True})
+
+
+# --- rotation ---------------------------------------------------------------
+
+
 def hdd_order(disks):
     hdds = [d for d in disks if d["kind"] == "hdd"]
     rank = {s: i for i, s in enumerate(HDD_PRIORITY)}
@@ -196,6 +320,24 @@ def rotation_days_in_month(day):
     return sum(1 for n in range(1, length + 1) if dt.date(day.year, day.month, n).weekday() in ROTATION_DAYS)
 
 
+def rotation_date(year, month, n):
+    """Date of the nth rotation day of a month, or None if the month is too short."""
+    for d in range(1, calendar.monthrange(year, month)[1] + 1):
+        day = dt.date(year, month, d)
+        if rotation_index(day) == n:
+            return day
+    return None
+
+
+def next_rotation_date(today, n):
+    """The nth rotation day of this month if still to come (today included), else of next month."""
+    day = rotation_date(today.year, today.month, n)
+    if day and day >= today:
+        return day
+    year, month = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
+    return rotation_date(year, month, n)
+
+
 def ssd_day(n_hdds):
     """Rotation day of the SSD/NVMe long tests, or None."""
     if SSD_LONG_DAY == "never":
@@ -205,6 +347,17 @@ def ssd_day(n_hdds):
 
 def last_long_day(n_hdds):
     return max(n_hdds, ssd_day(n_hdds) or 0)
+
+
+def scheduled_long_day(disk, disks):
+    """Rotation day of this disk's monthly long test, or None."""
+    if disk["kind"] != "hdd":
+        return ssd_day(len(hdd_order(disks)))
+    serials = [d["serial"] for d in hdd_order(disks)]
+    return serials.index(disk["serial"]) + 1
+
+
+# --- self-test logs ---------------------------------------------------------
 
 
 def in_progress(dev, j=None):
@@ -218,54 +371,9 @@ def in_progress(dev, j=None):
     return res.get("value") == 15  # SCSI: self-test in progress
 
 
-def start(disk, kind):
-    if in_progress(disk["dev"]):
-        log(f"{disk['dev']} {disk['serial']}: test already running, {kind} skipped")
-        return
-    if DRY:
-        log(f"(dry) would start {kind} on {disk['dev']} {disk['serial']}")
-        return
-    r = subprocess.run([SMARTCTL, "-t", kind, f"/dev/{disk['dev']}"], capture_output=True, text=True, check=False)
-    ok = r.returncode & 0b11 == 0  # bits 0-1: command line / device open errors
-    log(
-        f"{disk['dev']} {disk['serial']}: {kind} test {'started' if ok else 'FAILED to start'}"
-        + ("" if ok else f" rc={r.returncode} {r.stdout.strip()[-200:]}")
-    )
-    if not ok:
-        telegram(msg("start_failed", kind=kind, label=label(disk)))
-
-
-def cmd_short(disks):
-    for d in disks:
-        start(d, "short")
-
-
-def cmd_daily(disks, today):
-    n = rotation_index(today)
-    if n == 0:
-        log("not a rotation day: nothing to do")
-        return
-    hdds = hdd_order(disks)
-    started = False
-    if n <= len(hdds):
-        start(hdds[n - 1], "long")
-        started = True
-    if n == ssd_day(len(hdds)):
-        for d in disks:
-            if d["kind"] != "hdd":
-                start(d, "long")
-                started = True
-    if not started:
-        log(f"rotation day {n}: no long test scheduled")
-    days = rotation_days_in_month(today)
-    if n == days and len(hdds) > days:
-        missed = hdds[days:]
-        telegram(msg("not_reached", count=len(missed), days=days, disks=", ".join(label(d) for d in missed)))
-
-
-def latest_results(dev, j):
-    """Return list of (signature, type_string, result_string, verdict) newest first.
-    verdict: ok / aborted / failed / running."""
+def entries(j):
+    """Self-test log entries, newest first: dicts with sig, type, result, verdict, hours, kind.
+    verdict: ok / aborted / failed / running / unknown; kind: short / long / other."""
     rows = []
     if "ata_smart_self_test_log" in j:
         for e in j["ata_smart_self_test_log"].get("standard", {}).get("table", []):
@@ -279,7 +387,8 @@ def latest_results(dev, j):
                 verdict = "aborted"
             else:
                 verdict = "failed"
-            rows.append((f"{e['type']['string']}|{s}|{e.get('lifetime_hours')}", e["type"]["string"], s, verdict))
+            hours = e.get("lifetime_hours")
+            rows.append((f"{e['type']['string']}|{s}|{hours}", e["type"]["string"], s, verdict, hours))
     elif "nvme_self_test_log" in j:
         for e in j["nvme_self_test_log"].get("table", []):
             v = e["self_test_result"]["value"]
@@ -287,7 +396,8 @@ def latest_results(dev, j):
                 "ok" if v == 0 else "aborted" if v in (1, 2, 3, 4, 8, 9) else "failed" if v in (5, 6, 7) else "unknown"
             )
             typ = e["self_test_code"]["string"]
-            rows.append((f"{typ}|{v}|{e.get('power_on_hours')}", typ, e["self_test_result"]["string"], verdict))
+            hours = e.get("power_on_hours")
+            rows.append((f"{typ}|{v}|{hours}", typ, e["self_test_result"]["string"], verdict, hours))
     else:
         for i in range(20):
             e = j.get(f"scsi_self_test_{i}")
@@ -296,8 +406,51 @@ def latest_results(dev, j):
             v = e["result"]["value"]
             verdict = "ok" if v == 0 else "running" if v == 15 else "aborted" if v in (1, 2) else "failed"
             hours = e.get("power_on_time", {}).get("hours")
-            rows.append((f"{e['code']['string']}|{v}|{hours}", e["code"]["string"], e["result"]["string"], verdict))
-    return rows
+            rows.append(
+                (f"{e['code']['string']}|{v}|{hours}", e["code"]["string"], e["result"]["string"], verdict, hours)
+            )
+    out = []
+    for sig, typ, res, verdict, hours in rows:
+        low = typ.lower()
+        kind = "long" if ("long" in low or "extended" in low) else "short" if "short" in low else "other"
+        out.append({"sig": sig, "type": typ, "result": res, "verdict": verdict, "hours": hours, "kind": kind})
+    return out
+
+
+def latest_results(dev, j):
+    """Return list of (signature, type_string, result_string, verdict) newest first."""
+    return [(e["sig"], e["type"], e["result"], e["verdict"]) for e in entries(j)]
+
+
+def power_on_hours(j):
+    return j.get("power_on_time", {}).get("hours", j.get("nvme_smart_health_information_log", {}).get("power_on_hours"))
+
+
+def hours_ago(j, hours):
+    """Power-on hours since a self-test log entry; None if unknown."""
+    now = power_on_hours(j)
+    if now is None or hours is None:
+        return None
+    if "ata_smart_self_test_log" in j:  # ATA logs keep only the low 16 bits of the hours
+        return (now - hours) % 65536
+    return now - hours if now >= hours else None
+
+
+def last_test(j, kind, verdict=None):
+    """(entry, hours_ago) of the newest finished test of this kind (and verdict), or (None, None)."""
+    for e in entries(j):
+        if e["kind"] == kind and e["verdict"] != "running" and (verdict is None or e["verdict"] == verdict):
+            return e, hours_ago(j, e["hours"])
+    return None, None
+
+
+def describe(j, kind):
+    e, ago = last_test(j, kind)
+    if e is None:
+        return msg("no_long") if kind == "long" else "-"
+    if ago is None:
+        return e["verdict"]
+    return msg("today", verdict=e["verdict"]) if ago < 24 else msg("ago", verdict=e["verdict"], days=ago // 24)
 
 
 def counters(j):
@@ -317,10 +470,94 @@ def counters(j):
     return c
 
 
+def temperature(j):
+    return j.get("temperature", {}).get("current")
+
+
+# --- commands ---------------------------------------------------------------
+
+
+def start(disk, kind):
+    """Start a test; True if it was started (or would be, in dry-run)."""
+    if in_progress(disk["dev"]):
+        log(f"{disk['dev']} {disk['serial']}: test already running, {kind} skipped")
+        return False
+    if DRY:
+        log(f"(dry) would start {kind} on {disk['dev']} {disk['serial']}")
+        return True
+    r = subprocess.run([SMARTCTL, "-t", kind, f"/dev/{disk['dev']}"], capture_output=True, text=True, check=False)
+    ok = r.returncode & 0b11 == 0  # bits 0-1: command line / device open errors
+    log(
+        f"{disk['dev']} {disk['serial']}: {kind} test {'started' if ok else 'FAILED to start'}"
+        + ("" if ok else f" rc={r.returncode} {r.stdout.strip()[-200:]}")
+    )
+    if not ok:
+        notify(msg("start_failed", kind=kind, label=label(disk)))
+    return ok
+
+
+def cmd_short(disks):
+    for d in disks:
+        start(d, "short")
+
+
+def cmd_daily(disks, today):
+    n = rotation_index(today)
+    if n == 0:
+        log("not a rotation day: nothing to do")
+        return
+    hdds = hdd_order(disks)
+    started = False
+    if n <= len(hdds):
+        started = start(hdds[n - 1], "long") or started
+    if n == ssd_day(len(hdds)):
+        for d in disks:
+            if d["kind"] != "hdd":
+                started = start(d, "long") or started
+    if n > len(hdds):
+        started = retry_interrupted(disks, today, skip_ssds=n == ssd_day(len(hdds))) or started
+    if not started:
+        log(f"rotation day {n}: no long test scheduled")
+    days = rotation_days_in_month(today)
+    if n == days and len(hdds) > days:
+        missed = hdds[days:]
+        notify(msg("not_reached", count=len(missed), days=days, disks=", ".join(label(d) for d in missed)))
+
+
+def retry_interrupted(disks, today, skip_ssds=False):
+    """Restart long tests that check marked as interrupted this month: at most one HDD a day."""
+    state = load_state()
+    month = f"{today:%Y-%m}"
+    started = hdd_done = False
+    for d in hdd_order(disks) + [d for d in disks if d["kind"] != "hdd"]:
+        s = state.get(d["serial"], {})
+        if s.get("retry") != month or (d["kind"] == "hdd" and hdd_done) or (d["kind"] != "hdd" and skip_ssds):
+            continue
+        log(f"{d['dev']} {d['serial']}: retrying the interrupted long test")
+        if start(d, "long"):
+            started = True
+            hdd_done = hdd_done or d["kind"] == "hdd"
+            s.pop("retry", None)
+            s["retried"] = month
+    save_state(state)
+    return started
+
+
+def condition(s, key, active, alerts, text):
+    """Alert once when a condition starts; forget it when it ends."""
+    flags = s.setdefault("alerted", {})
+    if active and not flags.get(key):
+        alerts.append(text)
+        flags[key] = True
+    elif not active:
+        flags.pop(key, None)
+
+
 def cmd_check(disks, today, now=None):
     now = now or dt.datetime.now()
-    state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    state = load_state()
     first_run = not state
+    month = f"{today:%Y-%m}"
     alerts = []
     summary = []
     for d in disks:
@@ -328,23 +565,26 @@ def cmd_check(disks, today, now=None):
         if not j:
             alerts.append(msg("no_answer", label=label(d)))
             continue
-        s = state.setdefault(d["serial"], {"seen": [], "counters": {}, "health_ok": True})
+        s = disk_state(state, d["serial"])
 
         healthy = j.get("smart_status", {}).get("passed", True)
         if not healthy and s.get("health_ok", True):
             alerts.append(msg("health_failed", label=label(d)))
         s["health_ok"] = healthy
 
-        rows = latest_results(d["dev"], j)
-        for sig, typ, res, verdict in rows:
-            if sig in s["seen"] or verdict == "running":
+        for e in entries(j):
+            if e["sig"] in s["seen"] or e["verdict"] == "running":
                 continue
             if not first_run:
-                if verdict == "failed":
-                    alerts.append(msg("test_failed", label=label(d), type=typ, result=res))
-                elif verdict == "aborted":
-                    alerts.append(msg("test_aborted", label=label(d), type=typ, result=res))
-            s["seen"].append(sig)
+                if e["verdict"] == "failed":
+                    alerts.append(msg("test_failed", label=label(d), type=e["type"], result=e["result"]))
+                elif e["verdict"] == "aborted":
+                    text = msg("test_aborted", label=label(d), type=e["type"], result=e["result"])
+                    if e["kind"] == "long" and RETRY_INTERRUPTED and s.get("retried") != month:
+                        s["retry"] = month
+                        text += f": {msg('retry_note')}"
+                    alerts.append(text)
+            s["seen"].append(e["sig"])
         s["seen"] = s["seen"][-40:]
 
         for k, v in counters(j).items():
@@ -352,31 +592,42 @@ def cmd_check(disks, today, now=None):
             if old is not None and v > old:
                 alerts.append(msg("counter_grew", label=label(d), counter=k, old=old, new=v))
             s["counters"][k] = v
+            if k in THRESHOLDS:
+                text = msg("over_threshold", label=label(d), counter=k, value=v, limit=THRESHOLDS[k])
+                condition(s, f"threshold:{k}", v > THRESHOLDS[k], alerts, text)
 
-        long_rows = [r for r in rows if r[3] != "running" and any(w in r[1].lower() for w in ("long", "extended"))]
-        last = long_rows[0][3] if long_rows else msg("no_long")
-        summary.append(f"{d['dev']} {d['kind']} {d['serial']}: {last}")
+        temp = temperature(j)
+        if MAX_TEMPERATURE is not None and temp is not None:
+            text = msg("too_hot", label=label(d), value=temp, limit=MAX_TEMPERATURE)
+            condition(s, "temperature", temp > MAX_TEMPERATURE, alerts, text)
+
+        if MAX_DAYS_WITHOUT_LONG and scheduled_long_day(d, disks) is not None:
+            e, ago = last_test(j, "long", "ok")
+            age = ago if e else power_on_hours(j)  # never completed: as old as the disk
+            late = age is not None and age > MAX_DAYS_WITHOUT_LONG * 24
+            text = msg("no_long_days", label=label(d), days=age // 24) if e else msg("no_long_never", label=label(d))
+            condition(s, "no_long", late, alerts, text)
+
+        summary.append(f"{d['dev']} {d['kind']} {d['serial']}: {describe(j, 'long')}")
 
     for a in alerts:
         log(f"ALERT {a}")
     if alerts:
-        telegram(msg("alerts_title") + "\n" + "\n".join(alerts))
+        notify(msg("alerts_title") + "\n" + "\n".join(alerts))
 
     # Monthly summary in the evening of the day the last long tests ran.
-    month_key = f"{today:%Y-%m}"
     if (
         rotation_index(today) == last_long_day(len(hdd_order(disks)))
         and now.hour >= SUMMARY_HOUR
-        and state.get("_summary_sent") != month_key
+        and state.get("_summary_sent") != month
     ):
-        telegram(msg("summary_title", month=f"{today:%m/%Y}") + "\n" + "\n".join(summary))
-        state["_summary_sent"] = month_key
+        notify(msg("summary_title", month=f"{today:%m/%Y}") + "\n" + "\n".join(summary))
+        state["_summary_sent"] = month
 
     if first_run:
         log(f"first run: baseline saved for {len(disks)} disks, no alerts for old entries")
-    if not DRY:
-        STATE.write_text(json.dumps(state, indent=1))
-    else:
+    save_state(state)
+    if DRY:
         log("(dry) summary: " + "; ".join(summary))
 
 
@@ -394,20 +645,53 @@ def cmd_list(disks, today):
         print(f"WARNING: this month has only {days} rotation days, some disks get no long test")
 
 
+def cmd_status(disks, today):
+    """A table with every disk: health, last tests with their age, temperature, counters, next long test."""
+    rows = [("DEV", "KIND", "SERIAL", "HEALTH", "TEMP", "LAST SHORT", "LAST LONG", "NEXT LONG", "COUNTERS")]
+    for d in hdd_order(disks) + [d for d in disks if d["kind"] != "hdd"]:
+        j = smart(d["dev"], "-a")
+        if not j:
+            rows.append((d["dev"], d["kind"], d["serial"], "no answer", "", "", "", "", ""))
+            continue
+        health = "ok" if j.get("smart_status", {}).get("passed", True) else "FAILED"
+        if in_progress(d["dev"], j):
+            health += ", testing"
+        temp = temperature(j)
+        n = scheduled_long_day(d, disks)
+        nxt = next_rotation_date(today, n) if n else None
+        cnt = " ".join(f"{k}={v}" for k, v in counters(j).items())
+        rows.append(
+            (
+                d["dev"],
+                d["kind"],
+                d["serial"],
+                health,
+                f"{temp}°C" if temp is not None else "",
+                describe(j, "short"),
+                describe(j, "long"),
+                str(nxt) if nxt else "never",
+                cnt,
+            )
+        )
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip())
+
+
 def main():
     if "--version" in sys.argv:
         print(__version__)
         return
     cmd = next((a for a in sys.argv[1:] if not a.startswith("--")), "")
-    if cmd not in ("short", "daily", "check", "list"):
+    if cmd not in ("short", "daily", "check", "list", "status"):
         sys.exit(__doc__)
-    if PAUSE.exists() and cmd != "list":
+    if PAUSE.exists() and cmd not in ("list", "status"):
         log(f"{cmd}: PAUSE present, skipped")
         return
     disks = discover()
     today = dt.date.today()
-    if cmd == "list":
-        cmd_list(disks, today)
+    if cmd in ("list", "status"):
+        (cmd_list if cmd == "list" else cmd_status)(disks, today)
         return
     log(f"=== {cmd} ({len(disks)} disks){' dry-run' if DRY else ''}")
     if cmd == "short":
