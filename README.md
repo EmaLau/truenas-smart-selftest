@@ -10,9 +10,10 @@ TrueNAS 25.10 ("Goldeye") removed the scheduling of S.M.A.R.T. self-tests from t
 | Command | Suggested schedule | What it does |
 |---|---|---|
 | `short` | every Wednesday 02:00 | short self-test on every disk |
-| `daily` | every day 09:00 | on the Nth rotation day of the month (Mon–Fri by default), a **long** test on the Nth HDD; the rotation day after the last HDD, long tests on all SSDs and NVMe drives |
-| `check` | 02:30 and 21:00 | reads the results and sends a Telegram alert on failed or aborted tests, a failing health status or growing defect counters; a monthly summary after the last long test |
+| `daily` | every day 09:00 | on the Nth rotation day of the month (Mon–Fri by default), a **long** test on the Nth HDD; the rotation day after the last HDD, long tests on all SSDs and NVMe drives; interrupted long tests are retried on a free rotation day |
+| `check` | 02:30 and 21:00 | reads the results and alerts (Telegram, ntfy, e-mail or a webhook) on [problems](#alerts); a monthly summary after the last long test, with the age of each disk's last long test |
 | `list` | — | prints the rotation for the current month |
+| `status` | — | prints a table with every disk: health, temperature, last short and long test with their age, next long test, defect counters |
 
 Spreading long tests over the month means only one HDD is under a long test at a time.
 
@@ -22,6 +23,7 @@ Spreading long tests over the month means only one HDD is under a long test at a
 - A test is never started on a disk that is already running one.
 - The first `check` only saves a baseline: old log entries never trigger alerts.
 - A test in progress is judged when it ends, not skipped.
+- Alerts about a condition (a counter over its threshold, a hot disk, no recent long test) are sent once when it starts, not at every check.
 - A `PAUSE` file next to the script suspends everything; `--dry-run` shows what would happen without starting tests, sending messages or writing anything.
 - Works with ATA, SCSI/SAS and NVMe drives (`smartctl -j`). Python standard library only, nothing to install.
 
@@ -29,7 +31,7 @@ Spreading long tests over the month means only one HDD is under a long test at a
 
 - TrueNAS SCALE / Community Edition 25.10 (it should work on any Linux with `smartctl` 7+ and Python 3.11+).
 - Root access (System → Advanced Settings → Cron Jobs).
-- Optional: a Telegram bot for alerts.
+- Optional: a Telegram bot, an ntfy topic, an SMTP server or a webhook for alerts.
 
 ## Installation
 
@@ -66,15 +68,55 @@ To update: `git pull` in the same folder. `state.json` and `config.json` are not
 | `rotation_weekdays` | `["mon", "tue", "wed", "thu", "fri"]` | Weekdays that count as rotation days for the long tests. |
 | `ssd_long_day` | `"after_hdds"` | When SSDs and NVMe drives get their long test: `"after_hdds"` (the rotation day after the last HDD), a rotation day number (`1` = the first), or `"never"`. |
 | `summary_hour` | `20` | The monthly summary is sent by the first `check` at or after this hour, on the day of the last long test. |
+| `max_days_without_long` | `45` | Alert when a disk has no completed long test for this many power-on days (or none in its log, once the disk is older than that). `0` turns it off. Disks without a scheduled long test (`ssd_long_day: "never"`) are skipped. |
+| `thresholds` | `{}` | Alert when a defect counter goes **above** a value, besides the alert when it grows. Counters: `grown_defects`, `read_uncorrected` (SCSI), `ata_5`, `ata_197`, `ata_198` (ATA), `media_errors` (NVMe). Example: `{"grown_defects": 100}`. |
+| `max_temperature` | none | Alert when a disk is hotter than this, in °C, at a check. |
+| `retry_interrupted` | `true` | Retry a long test that was aborted (by a reboot, a reset or a host command) once, on the next rotation day without an HDD long test. At most one retry per disk per month, and one HDD at a time. |
+| `notify` | `{}` | More alert channels, next to Telegram: see below. |
 | `smartctl` | `"/usr/sbin/smartctl"` | Path to `smartctl`. |
 
 The rotation has room for 4 HDDs per weekday in the shortest month: 20 with the default Monday–Friday. `list` warns if a month is too short for your disks, and `daily` sends an alert on the last rotation day if some HDDs got no long test.
 
-Telegram file example:
+### Notification channels
+
+Every alert goes to all the configured channels; a channel that fails is logged and the others still get the message. Without any channel, alerts are only written to the log.
 
 ```json
-{"bot_token": "123456:ABC...", "allowed_chat_ids": [123456789]}
+{
+  "telegram_config": "/mnt/tank/apps/telegram.json",
+  "notify": {
+    "ntfy": {"url": "https://ntfy.sh/your-private-topic", "token": "tk_optional"},
+    "webhook": {"url": "https://discord.com/api/webhooks/...", "field": "content"},
+    "email": {
+      "host": "smtp.example.com", "port": 587, "starttls": true,
+      "username": "nas@example.com", "password_file": "/mnt/tank/apps/smtp-password",
+      "from": "nas@example.com", "to": ["me@example.com"]
+    }
+  }
+}
 ```
+
+- **Telegram**: the file in `telegram_config` holds `{"bot_token": "123456:ABC...", "allowed_chat_ids": [123456789]}`.
+- **ntfy**: a POST with the text as body; `token` is optional, for protected topics.
+- **webhook**: a JSON POST with the text in `field` (default `text`, which Slack and Mattermost use; Discord wants `content`).
+- **email**: `port` defaults to 587 and `starttls` to `true`; the password is read from `password_file` so it never sits in `config.json`.
+
+Keep `config.json` and these files readable only by root (`chmod 600`).
+
+## Alerts
+
+| Alert | When |
+|---|---|
+| 🔴 test FAILED | a new failed entry in a disk's self-test log |
+| 🟡 test aborted | a new aborted or interrupted entry; for a long test, with the retry note when `retry_interrupted` is on |
+| 🔴 health status FAILED | the overall SMART health turns from passed to failed |
+| 🟠 counter grew | a defect counter is higher than at the previous check |
+| 🔴 above the threshold | a counter goes over its value in `thresholds` |
+| 🌡️ temperature | a disk is hotter than `max_temperature` |
+| ⏰ no completed long test | for more than `max_days_without_long` days |
+| ⚠️ could not start / not reached | `smartctl -t` failed, or the month had fewer rotation days than HDDs |
+
+The first `check` never alerts about old log entries, but it does report conditions that are already true, such as a disk without a long test.
 
 ## Trying it with `--dry-run`
 
@@ -95,10 +137,25 @@ $ sudo python3 smart_selftest.py daily --dry-run
 $ sudo python3 smart_selftest.py check --dry-run
 2027-03-02T21:30:03 === check (6 disks) dry-run
 2027-03-02T21:30:05 ALERT 🟡 sdi (SSD0000002): Short offline test aborted (Interrupted (host reset))
-2027-03-02T21:30:05 TELEGRAM (dry): 🧪 SMART tests:
+2027-03-02T21:30:05 NOTIFY (dry): 🧪 SMART tests:
 🟡 sdi (SSD0000002): Short offline test aborted (Interrupted (host reset))
 2027-03-02T21:30:05 (dry) summary: sdc hdd HDD0000005: ok; sdd hdd HDD0000001: aborted; sdg hdd HDD0000002: ok; sdh ssd SSD0000001: ok; sdi ssd SSD0000002: aborted; nvme0n1 nvme NVME000001: ok
 ```
+
+And `status`, to see every disk at a glance:
+
+```console
+$ sudo python3 smart_selftest.py status
+DEV      KIND  SERIAL      HEALTH  TEMP  LAST SHORT           LAST LONG             NEXT LONG   COUNTERS
+sdg      hdd   HDD0000002  ok      31°C  ok, 4 days ago       ok, 18 days ago       2027-04-01  grown_defects=56 read_uncorrected=39
+sdc      hdd   HDD0000005  ok      30°C  ok, 4 days ago       aborted, 73 days ago  2027-03-02  grown_defects=0 read_uncorrected=0
+sdd      hdd   HDD0000001  ok      33°C  ok, today            ok, 25 days ago       2027-03-03  grown_defects=0 read_uncorrected=0
+sdh      ssd   SSD0000001  ok      23°C  ok, 4 days ago       ok, 16 days ago       2027-03-04  ata_5=0 ata_197=0
+sdi      ssd   SSD0000002  ok      40°C  aborted, 4 days ago  aborted, 16 days ago  2027-03-04  ata_5=0 ata_197=0 ata_198=0
+nvme0n1  nvme  NVME000001  ok      31°C  ok, 4 days ago       ok, 15 days ago       2027-03-04  media_errors=0
+```
+
+Ages are counted in power-on hours, which is the clock the disks themselves use for their logs.
 
 `python3 smart_selftest.py --version` prints the version.
 
@@ -107,7 +164,7 @@ $ sudo python3 smart_selftest.py check --dry-run
 | File | Contents |
 |---|---|
 | `config.json` | Your settings (optional) |
-| `state.json` | Per disk: results already seen, last defect counters, health status |
+| `state.json` | Per disk: results already seen, last defect counters, health status, alerts already sent, pending retries |
 | `logs/smart-YYYYMM.log` | Monthly log |
 | `PAUSE` | If present, nothing runs |
 
